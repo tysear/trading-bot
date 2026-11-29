@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v5.2 (web)
+Quant Trading Bot v5.3 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -98,6 +98,7 @@ NOISE_RE = re.compile(
     r"crypto(currency)? (atms?|machines|kiosks?)|bitcoin atms?|"
     r"mcglone|\bgala\b|meme ?coins?|everything bubble|price (target|forecast)|"
     r"sees (bitcoin|btc|ether|eth|xrp|solana)\b.{0,25}\bat \$|"
+    r"official exchange rates|bank of russia|central bank of russia|"
     r"best (crypto|altcoin)|top \d+ |\b\d+x\b|could (soar|explode|skyrocket)|sponsored|"
     r"\bby 20(2[7-9]|[3-9]\d)\b|\bfor 20(2[7-9]|[3-9]\d)\b",
     re.IGNORECASE,
@@ -311,7 +312,16 @@ def compute_indicators(df, interval):
     bpd = BARS_PER_DAY[interval]
 
     def change(n):
-        return float((c.iloc[-1] / c.iloc[-1 - n] - 1) * 100) if len(c) > n + 1 else None
+        # n شمعة على أصل يتداول 24 ساعة؛ نحوّلها لساعات فعلية حتى تصح الأسهم والفوركس والذهب
+        try:
+            hours = n * 24.0 / bpd
+            target = df.index[-1] - pd.Timedelta(hours=hours)
+            prior = c[df.index <= target]
+            if len(prior) == 0 or prior.iloc[-1] <= 0:
+                return None
+            return float((c.iloc[-1] / prior.iloc[-1] - 1) * 100)
+        except Exception:
+            return None
 
     vol_ratio = None
     if len(v) > 25:
@@ -1982,6 +1992,9 @@ CHART_HTML = r"""<!DOCTYPE html>
   #macdWrap{flex:.9;min-height:70px;position:relative;border-top:1px solid var(--hair)}
   .tag{position:absolute;left:8px;top:3px;font-size:11px;color:var(--mute);z-index:3;pointer-events:none}
   #msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;color:var(--mute);z-index:5;direction:rtl;background:rgba(11,19,23,.9);line-height:1.9}
+  #zones{display:flex;flex-wrap:wrap;gap:6px 8px;padding:6px 12px;border-top:1px solid var(--hair);background:var(--panel);font-size:12px;color:var(--mute);direction:rtl}
+  #zones .z{border:1px solid var(--hair);border-radius:4px;padding:2px 8px}
+  #zones .z.u{border-color:rgba(56,217,169,.5)}#zones .z.d{border-color:rgba(255,111,89,.5)}
   #hintbar{font-size:12px;color:var(--mute);padding:5px 14px;border-top:1px solid var(--hair);background:var(--panel);min-height:26px}
 
   /* قائمة الأصول */
@@ -2032,6 +2045,7 @@ CHART_HTML = r"""<!DOCTYPE html>
       <button data-tool="trend" title="خط اتجاه"><svg viewBox="0 0 24 24"><path d="M4 19L20 5"/><circle cx="4" cy="19" r="1.6"/><circle cx="20" cy="5" r="1.6"/></svg></button>
       <button data-tool="rect" title="مستطيل"><svg viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12" rx="1"/></svg></button>
       <hr>
+      <button id="fit" title="ملاءمة السعر"><svg viewBox="0 0 24 24"><path d="M12 3v18M8 7l4-4 4 4M8 17l4 4 4-4"/></svg></button>
       <button id="undo" title="تراجع"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/></svg></button>
       <button id="clear" title="مسح الرسومات"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button>
     </div>
@@ -2042,6 +2056,7 @@ CHART_HTML = r"""<!DOCTYPE html>
       <div id="macdWrap"><div class="tag">MACD 12/26/9</div><div id="macdBox"></div></div>
     </div>
   </div>
+  <div id="zones"></div>
   <div id="hintbar"></div>
 </div>
 <aside id="side">
@@ -2157,6 +2172,7 @@ function render(first){
   if(first){chart.timeScale().setVisibleLogicalRange({from:Math.max(0,cs.length-110),to:cs.length+6})}
   else if(range){try{chart.timeScale().setVisibleLogicalRange(range)}catch(e){}}
   headPrice(d.candles[d.candles.length-1]);
+  paintZones();
   var s=d.signal;if(s){setGauge(s.action,s.score,s.reasons,s.note);st.sig[st.sym]=s.action;paintList()}
   dirty=true;
 }
@@ -2167,6 +2183,15 @@ function applyVis(){
   document.querySelectorAll('[data-ind]').forEach(function(b){b.classList.toggle('on',!!st.ind[b.dataset.ind])});
 }
 
+function paintZones(){
+  var d=st.data,el=$('zones');if(!d){el.textContent='';return}
+  var px=d.candles[d.candles.length-1].close,h='';
+  (d.zones||[]).forEach(function(z){
+    var mid=(z.low+z.high)/2,pct=(mid-px)/px*100,up=z.dir>0;
+    h+='<span class="z n '+(up?'u':'d')+'">'+(z.kind==='ob'?'OB':'FVG')+(up?' ↑ ':' ↓ ')+fmtP(z.low)+'–'+fmtP(z.high)+' ('+(pct>=0?'+':'')+pct.toFixed(2)+'%)</span>';
+  });
+  el.innerHTML=h||'لا توجد مناطق OB أو FVG غير مستهلكة قريبة من السعر على هذا الفريم.';
+}
 // ===== طبقة الرسم =====
 var cv=$('ov'),ctx=cv.getContext('2d'),dirty=true,lastSig='';
 function sizeCanvas(){var b=$('mainBox'),r=window.devicePixelRatio||1,w=b.clientWidth,h=b.clientHeight;
@@ -2283,6 +2308,9 @@ document.querySelectorAll('[data-tool]').forEach(function(b){b.onclick=function(
   st.tool=b.dataset.tool;st.pending=null;st.hover=null;
   document.querySelectorAll('[data-tool]').forEach(function(x){x.classList.toggle('on',x===b)});
   setHint(st.tool==='hline'?'انقر لوضع خط أفقي':st.tool==='cursor'?'':'انقر على النقطة الأولى…');dirty=true}});
+$('fit').onclick=function(){
+  chart.priceScale('right').applyOptions({autoScale:true});
+  var n=st.data?st.data.candles.length:0;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(0,n-110),to:n+6});dirty=true};
 $('undo').onclick=function(){st.drawings.pop();saveDrawings();dirty=true};
 $('clear').onclick=function(){if(st.drawings.length&&confirm('مسح كل الرسومات على هذا الرمز؟')){st.drawings=[];saveDrawings();dirty=true}};
 
@@ -2480,7 +2508,7 @@ function renderAlerts(){
     const ev=a.interval==='event';
     const parts=String(a.text||'').split('\n');
     const head=ev?'<b>📅 '+esc(a.symbol)+' — حدث اقتصادي</b>':'<b>'+esc(a.symbol)+' ('+esc(a.interval)+')</b>';
-    let h='<div class="alert '+(a.dir>0?'up':a.dir<0?'down':'')+'"><div class="ah">'+head+'<span class="lbl">'+esc(a.time)+'</span></div><div>'+esc(parts[0])+'</div>';
+    let h='<div class="alert '+(a.dir>0?'up':a.dir<0?'down':'')+'"><div class="ah">'+head+'<span class="lbl ltr">'+esc(a.time)+'</span></div><div>'+esc(parts[0])+'</div>';
     parts.slice(1).forEach(t=>{h+='<div class="lbl">'+esc(t)+'</div>';});
     if(a.hint)h+='<div class="hint">💡 '+esc(a.hint)+'</div>';
     if(!ev)h+='<div class="lbl">السعر: <span class="ltr">'+fmt(a.price)+'</span></div><button class="mini alt" data-sym="'+esc(a.symbol)+'" data-tf="'+esc(a.interval)+'">عرض التحليل (بدون AI)</button>';
