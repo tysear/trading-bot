@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v5.3 (web)
+Quant Trading Bot v5.4 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -1877,6 +1877,90 @@ def quick_signal(df, interval):
         return None
 
 
+def build_plan(action, ind, smc, h, l, note=None):
+    """خطة صفقة آلية: دخول، وقف خسارة خلف نقطة إبطال هيكلية، أهداف عند السيولة/المناطق، وحجم المخاطرة R.
+    قواعد حسابية على الهيكل وATR، وليست ضماناً لنتيجة."""
+    price, atr = float(ind["price"]), float(ind["atr"] or 0)
+    d = direction(action)
+    if atr <= 0:
+        return None
+    smc = smc or {}
+    liq_up = [z["level"] for z in smc.get("liquidity_above", [])]
+    liq_dn = [z["level"] for z in smc.get("liquidity_below", [])]
+    zones = [dict(z, kind="OB") for z in smc.get("order_blocks", [])] + [dict(z, kind="FVG") for z in smc.get("fvg", [])]
+    if d == 0:
+        up = min([x for x in liq_up + [ind["resistance_50"]] if x > price], default=None)
+        dn = max([x for x in liq_dn + [ind["support_50"]] if x < price], default=None)
+        return {"side": 0, "action": action, "note": note or "لا ميزة واضحة الآن؛ الأفضل الانتظار.",
+                "watch_up": up, "watch_down": dn}
+    # --- وقف الخسارة خلف أقرب نقطة إبطال هيكلية على بعد 0.8 ATR على الأقل
+    swing = float(l[-20:].min()) if d > 0 else float(h[-20:].max())
+    cands = [swing]
+    for z in zones:
+        if z["dir"] == d:
+            cands.append(z["low"] if d > 0 else z["high"])
+    for s in smc.get("recent_sweeps", []):
+        if s["dir"] == d:
+            cands.append(s["level"])
+    ok = [x for x in cands if d * (price - x) >= 0.8 * atr]
+    basis = "هيكلي"
+    if ok:
+        level = max(ok) if d > 0 else min(ok)           # الأقرب للسعر
+        sl = level - d * 0.25 * atr
+    else:
+        sl, basis = price - d * 1.5 * atr, "ATR"
+    if abs(price - sl) > 3 * atr:
+        sl, basis = price - d * 1.5 * atr, "ATR"
+    risk = abs(price - sl)
+    # --- الأهداف: أقرب عوائق/سيولة في اتجاه الصفقة
+    obst = []
+    for x in (liq_up if d > 0 else liq_dn) + [ind["resistance_50"] if d > 0 else ind["support_50"]]:
+        if d * (x - price) > 0:
+            obst.append((x, "سيولة"))
+    for z in zones:
+        if z["dir"] == -d:
+            edge = z["low"] if d > 0 else z["high"]
+            if d * (edge - price) > 0:
+                obst.append((edge, z["kind"]))
+    obst.sort(key=lambda t: d * (t[0] - price))
+    blockers = [o for o in obst if d * (o[0] - price) < 1.0 * risk]
+    t1 = next((o for o in obst if d * (o[0] - price) >= 1.0 * risk), None)
+    tp1 = t1 or (price + d * 1.5 * risk, "1.5R")
+    t2 = next((o for o in obst if d * (o[0] - tp1[0]) > 0.5 * risk and d * (o[0] - price) >= 2.0 * risk), None)
+    tp2 = t2 or (price + d * max(3.0 * risk, d * (tp1[0] - price) + 1.0 * risk), "3R")
+    rr = lambda x: abs(x - price) / risk
+    # --- دخول عند التراجع إلى منطقة بنفس الاتجاه
+    limit = None
+    near = [z for z in zones if z["dir"] == d and d * (price - (z["high"] if d > 0 else z["low"])) > 0
+            and abs(price - (z["high"] if d > 0 else z["low"])) <= 2.0 * atr]
+    if near:
+        z = min(near, key=lambda q: abs(price - (q["high"] if d > 0 else q["low"])))
+        e = z["high"] if d > 0 else z["low"]
+        sl2 = min(sl, z["low"] - 0.25 * atr) if d > 0 else max(sl, z["high"] + 0.25 * atr)
+        r2 = abs(e - sl2)
+        if r2 > 0:
+            limit = {"entry": e, "sl": sl2, "kind": z["kind"], "rr1": abs(tp1[0] - e) / r2, "rr2": abs(tp2[0] - e) / r2}
+    notes = []
+    if blockers:
+        notes.append(f"عائق قبل 1R عند {fmt_price(blockers[0][0])} ({blockers[0][1]}).")
+    if basis == "ATR":
+        notes.append("لا نقطة إبطال هيكلية مناسبة؛ الوقف مبني على 1.5 ATR.")
+    if note:
+        notes.append(note)
+    score = ind.get("_score", 0)
+    if rr(tp2[0]) >= 2 and not blockers and abs(score) >= 3:
+        quality = "جيدة"
+    elif rr(tp1[0]) >= 1 and rr(tp2[0]) >= 1.5 and len(blockers) <= 1:
+        quality = "متوسطة"
+    else:
+        quality = "ضعيفة"
+    return {"side": d, "action": action, "entry": price, "sl": sl, "sl_basis": basis, "risk": risk,
+            "risk_pct": risk / price * 100,
+            "tp1": {"price": tp1[0], "rr": rr(tp1[0]), "basis": tp1[1]},
+            "tp2": {"price": tp2[0], "rr": rr(tp2[0]), "basis": tp2[1]},
+            "limit": limit, "quality": quality, "notes": notes, "atr": atr}
+
+
 def chart_payload(symbol, interval):
     df = fetch_ohlcv(symbol, interval)
     if df is None or len(df) < 30:
@@ -1905,6 +1989,7 @@ def chart_payload(symbol, interval):
         "zones": [], "liquidity": [], "markers": [], "equilibrium": None, "events": [],
         "signal": quick_signal(df, interval),
     }
+    smc = None
     try:
         atr = float(atr_wilder(df["high"], df["low"], df["close"]).iloc[-1])
         smc = smc_analysis(df, atr)
@@ -1926,6 +2011,15 @@ def chart_payload(symbol, interval):
             out["markers"] = sorted(marks, key=lambda m: m["time"])
     except Exception:
         logger.exception("chart SMC overlay failed")
+    out["plan"] = None
+    try:
+        ind = compute_indicators(df, interval)
+        score, _ = quant_score(ind)
+        ind["_score"] = score
+        action, gnote = level_guard(score_to_action(score), ind)
+        out["plan"] = build_plan(action, ind, smc, h, l, gnote)
+    except Exception:
+        logger.exception("trade plan failed")
     if CALENDAR_ENABLED:
         with _cal_lock:
             src = list(_cal["events"])
@@ -1995,6 +2089,19 @@ CHART_HTML = r"""<!DOCTYPE html>
   #zones{display:flex;flex-wrap:wrap;gap:6px 8px;padding:6px 12px;border-top:1px solid var(--hair);background:var(--panel);font-size:12px;color:var(--mute);direction:rtl}
   #zones .z{border:1px solid var(--hair);border-radius:4px;padding:2px 8px}
   #zones .z.u{border-color:rgba(56,217,169,.5)}#zones .z.d{border-color:rgba(255,111,89,.5)}
+  #plan{position:absolute;left:10px;top:8px;width:272px;max-height:calc(100% - 16px);overflow-y:auto;z-index:4;background:rgba(16,27,33,.94);border:1px solid var(--hair);border-radius:6px;direction:rtl;font-size:12px;line-height:1.7;backdrop-filter:blur(3px)}
+  #plan .ph{display:flex;justify-content:space-between;align-items:center;padding:7px 10px;cursor:pointer;font-weight:600}
+  #plan .pb{padding:2px 10px 9px;border-top:1px solid var(--hair)}
+  #plan.col .pb{display:none}
+  #plan table{width:100%;border-collapse:collapse}
+  #plan td{padding:2px 0}#plan td:last-child{text-align:end;white-space:nowrap;padding-inline-start:8px}
+  #plan .q{display:inline-block;padding:0 7px;border-radius:3px;border:1px solid var(--hair)}
+  #plan input{width:72px;background:var(--bg);border:1px solid var(--hair);border-radius:3px;padding:2px 5px;direction:ltr;text-align:end;font-size:12px}
+  #plan .sz{margin-top:6px}
+  #plan summary{cursor:pointer;color:var(--mute);margin-top:6px}
+  #plan .dt[open] summary{margin-bottom:2px}
+  #plan .nt{color:var(--mute);margin-top:5px}
+  #plan .tiny{color:var(--dim);font-size:11px;margin-top:5px}
   #hintbar{font-size:12px;color:var(--mute);padding:5px 14px;border-top:1px solid var(--hair);background:var(--panel);min-height:26px}
 
   /* قائمة الأصول */
@@ -2017,6 +2124,14 @@ CHART_HTML = r"""<!DOCTYPE html>
   #sideFoot{padding:9px 12px;border-top:1px solid var(--hair);font-size:11px;color:var(--dim);line-height:1.7}
   #sideBtn{display:none}
   @media (max-width:900px){
+    #head{gap:6px 10px;padding:8px 10px}
+    #title{font-size:16px}#priceBig{font-size:20px}
+    #chips{flex-wrap:nowrap;overflow-x:auto;width:100%;padding-bottom:2px}
+    #chips .chip{flex:none}
+    #zones{flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
+    #zones .z{flex:none}
+    #sigWhy{display:none}
+    #plan{width:min(236px,70vw)}
     #app{grid-template-columns:minmax(0,1fr)}
     #side{position:fixed;inset:0 0 0 auto;width:min(86vw,320px);z-index:20;transform:translateX(100%);transition:transform .25s}
     body.open #side{transform:none}
@@ -2034,7 +2149,7 @@ CHART_HTML = r"""<!DOCTYPE html>
     <div id="titleBox"><span id="title" class="n">XRP-USD</span><span id="priceBig" class="n">-</span><span id="chg" class="n"></span></div>
     <span id="tfs"></span>
     <div id="chips"><button class="chip" data-ind="ema">EMA</button><button class="chip" data-ind="bb">BB</button><button class="chip" data-ind="vol">حجم</button>
-      <button class="chip" data-ind="smc">SMC</button><button class="chip" data-ind="news">أخبار</button><button class="chip" data-ind="sub">RSI/MACD</button></div>
+      <button class="chip" data-ind="plan">الخطة</button><button class="chip" data-ind="smc">SMC</button><button class="chip" data-ind="news">أخبار</button><button class="chip" data-ind="sub">RSI/MACD</button></div>
     <button class="chip" id="sideBtn">الأصول</button><a class="chip" id="back" href="/dashboard" style="text-decoration:none">اللوحة</a>
     <div id="sigBox"><span id="sigLabel">-</span><div class="gauge" id="gauge"><i></i><i></i><i></i><i></i><i></i><b class="nd"></b></div><div id="sigWhy"></div></div>
   </div>
@@ -2051,7 +2166,7 @@ CHART_HTML = r"""<!DOCTYPE html>
     </div>
     <div id="wrap">
       <div id="legend">&nbsp;</div>
-      <div id="mainBox"><div id="main"></div><canvas id="ov"></canvas><div id="msg">جارٍ التحميل…</div></div>
+      <div id="mainBox"><div id="main"></div><canvas id="ov"></canvas><div id="msg">جارٍ التحميل…</div><div id="plan"></div></div>
       <div id="rsiWrap"><div class="tag">RSI 14</div><div id="rsiBox"></div></div>
       <div id="macdWrap"><div class="tag">MACD 12/26/9</div><div id="macdBox"></div></div>
     </div>
@@ -2079,7 +2194,7 @@ var LABEL=['بيع قوي','بيع حذر','محايد','شراء حذر','شر�
 var COL=['#ff6f59','#ff6f59','#d4b36a','#38d9a9','#38d9a9'];
 var OPA=[1,.55,1,.55,1];
 var st={sym:(qs.get('symbol')||'XRP-USD').toUpperCase(),tf:qs.get('tf')||'1h',tool:'cursor',pending:null,hover:null,data:null,
-        ind:{ema:true,bb:false,vol:true,smc:true,news:true,sub:true},drawings:[],list:[],sig:{},busy:false};
+        ind:{ema:true,bb:false,vol:true,smc:true,news:true,sub:true,plan:true},drawings:[],list:[],sig:{},busy:false};
 if(TFS.indexOf(st.tf)<0)st.tf='1h';
 var OFF=-new Date().getTimezoneOffset()*60;
 var tz=function(t){return t+OFF};
@@ -2092,6 +2207,7 @@ $('back').href='/dashboard'+(token?'?token='+encodeURIComponent(token):'');
 function showMsg(t){var m=$('msg');if(t){m.textContent=t;m.style.display='flex'}else m.style.display='none'}
 function setHint(t){$('hintbar').textContent=t||'الرسم: اختر أداة من الشريط الجانبي ثم انقر على الشارت (الخط والمستطيل نقرتان). الرسومات تُحفظ في متصفحك فقط.'}
 setHint('');
+if(window.innerWidth<900)setTimeout(function(){var p=$('plan');if(p)p.classList.add('col')},0);
 function fmtP(p){if(p==null||!isFinite(p))return '-';var a=Math.abs(p);return a>=1000?p.toFixed(2):a>=10?p.toFixed(3):a>=1?p.toFixed(4):p.toFixed(6)}
 function dispName(s){return NAMES[s]||s.replace('-USD','')}
 
@@ -2169,10 +2285,17 @@ function render(first){
       return {time:tz(m.time),position:bull?'belowBar':'aboveBar',color:m.kind==='SWP'?'#d4b36a':(bull?'#38d9a9':'#ff6f59'),
         shape:m.kind==='SWP'?'square':(m.kind==='CHoCH'?'circle':(bull?'arrowUp':'arrowDown')),text:m.kind}}));
   }else candle.setMarkers([]);
+  var P=d.plan;
+  if(st.ind.plan&&P&&P.side){
+    var pl=function(price,col,title,st2){priceLines.push(candle.createPriceLine({price:price,color:col,lineWidth:1,lineStyle:st2,axisLabelVisible:true,title:title}))};
+    pl(P.entry,'#eae4d6','دخول',0);pl(P.sl,'#ff6f59','وقف',0);
+    pl(P.tp1.price,'#38d9a9','هدف 1 · '+P.tp1.rr.toFixed(1)+'R',2);pl(P.tp2.price,'#38d9a9','هدف 2 · '+P.tp2.rr.toFixed(1)+'R',2);
+    if(P.limit)pl(P.limit.entry,'#d4b36a','دخول عند التراجع',1);
+  }
   if(first){chart.timeScale().setVisibleLogicalRange({from:Math.max(0,cs.length-110),to:cs.length+6})}
   else if(range){try{chart.timeScale().setVisibleLogicalRange(range)}catch(e){}}
   headPrice(d.candles[d.candles.length-1]);
-  paintZones();
+  paintZones();paintPlan();
   var s=d.signal;if(s){setGauge(s.action,s.score,s.reasons,s.note);st.sig[st.sym]=s.action;paintList()}
   dirty=true;
 }
@@ -2183,6 +2306,46 @@ function applyVis(){
   document.querySelectorAll('[data-ind]').forEach(function(b){b.classList.toggle('on',!!st.ind[b.dataset.ind])});
 }
 
+function num(v,d){return (v==null||!isFinite(v))?'-':Number(v).toFixed(d==null?2:d)}
+function paintPlan(){
+  var el=$('plan'),d=st.data,P=d&&d.plan;
+  if(!st.ind.plan||!P){el.style.display='none';return}
+  el.style.display='block';
+  var colp=P.side>0?'#38d9a9':P.side<0?'#ff6f59':'#d4b36a';
+  var h='<div class="ph" id="phd"><span>خطة الصفقة · <span style="color:'+colp+'">'+(P.side>0?'شراء':P.side<0?'بيع':'انتظار')+'</span></span><span>'+(el.classList.contains('col')?'＋':'－')+'</span></div><div class="pb">';
+  if(!P.side){
+    h+='<div class="nt">'+(P.note||'لا ميزة واضحة الآن.')+'</div>';
+    if(P.watch_up!=null)h+='<div>إغلاق ثابت فوق <b class="n">'+fmtP(P.watch_up)+'</b> يفتح سيناريو شراء.</div>';
+    if(P.watch_down!=null)h+='<div>إغلاق ثابت تحت <b class="n">'+fmtP(P.watch_down)+'</b> يفتح سيناريو بيع.</div>';
+    h+='<div class="tiny">مستويات مراقبة وليست توصية.</div></div>';el.innerHTML=h;wirePlan();return;
+  }
+  var qc=P.quality==='جيدة'?'#38d9a9':P.quality==='ضعيفة'?'#ff6f59':'#d4b36a';
+  h+='<table class="n"><tr><td>الدخول الآن</td><td>'+fmtP(P.entry)+'</td></tr>'+
+    (P.limit?'<tr><td>دخول عند التراجع <bdi>('+P.limit.kind+')</bdi></td><td>'+fmtP(P.limit.entry)+'</td></tr>':'')+
+    '<tr><td style="color:#ff6f59">وقف الخسارة</td><td style="color:#ff6f59">'+fmtP(P.sl)+' (−'+P.risk_pct.toFixed(2)+'%)</td></tr>'+
+    '<tr><td style="color:#38d9a9">الهدف 1 <bdi>('+P.tp1.basis+')</bdi></td><td style="color:#38d9a9">'+fmtP(P.tp1.price)+' ('+P.tp1.rr.toFixed(1)+'R)</td></tr>'+
+    '<tr><td style="color:#38d9a9">الهدف 2 <bdi>('+P.tp2.basis+')</bdi></td><td style="color:#38d9a9">'+fmtP(P.tp2.price)+' ('+P.tp2.rr.toFixed(1)+'R)</td></tr></table>'+
+    '<div>جودة الخطة: <span class="q" style="color:'+qc+';border-color:'+qc+'">'+P.quality+'</span> <span style="color:var(--mute)">وقف '+(P.sl_basis==='هيكلي'?'خلف نقطة إبطال هيكلية':'مبني على ATR')+'</span></div>';
+  (P.notes||[]).forEach(function(t){h+='<div class="nt">'+t+'</div>'});
+  var acc=lsGet('plan_acc',{bal:1000,risk:1});
+  h+='<details class="dt"><summary>الحجم والخروج</summary><div class="sz">رأس المال <input id="pBal" value="'+acc.bal+'" inputmode="decimal"> المخاطرة % <input id="pRisk" value="'+acc.risk+'" inputmode="decimal" style="width:44px"><div id="pOut" class="n"></div></div>';
+  h+='<div class="nt">الخروج: عند ضرب الوقف أو إغلاق شمعة خلفه تُلغى الخطة. عند بلوغ الهدف 1 اقفل جزءاً وانقل الوقف لسعر الدخول.</div></details>';
+  h+='<div class="tiny">خطة آلية من الهيكل وATR، وليست نصيحة مالية ولا تضمن نتيجة.</div></div>';
+  el.innerHTML=h;wirePlan();calcSize();
+}
+function calcSize(){
+  var P=st.data&&st.data.plan;if(!P||!P.side||!$('pBal'))return;
+  var bal=parseFloat($('pBal').value),rk=parseFloat($('pRisk').value);
+  if(!(bal>0)||!(rk>0)){$('pOut').textContent='أدخل رأس المال والمخاطرة';return}
+  lsSet('plan_acc',{bal:bal,risk:rk});
+  var cash=bal*rk/100,units=cash/P.risk,fx=/=X$/.test(st.sym);
+  $('pOut').innerHTML='أقصى خسارة <b>$'+cash.toFixed(2)+'</b> ← الكمية <b>'+(units>=100?units.toFixed(0):units.toPrecision(3))+'</b>'+(fx?' (≈ '+(units/100000).toFixed(2)+' لوت)':'')+' · قيمة الصفقة ≈ $'+(units*P.entry).toFixed(0)+
+    '<br>ربح الهدف 1 ≈ $'+(cash*P.tp1.rr).toFixed(2)+' · الهدف 2 ≈ $'+(cash*P.tp2.rr).toFixed(2);
+}
+function wirePlan(){
+  var h=$('phd');if(h)h.onclick=function(){$('plan').classList.toggle('col');paintPlan()};
+  ['pBal','pRisk'].forEach(function(i){var e=$(i);if(e)e.oninput=calcSize});
+}
 function paintZones(){
   var d=st.data,el=$('zones');if(!d){el.textContent='';return}
   var px=d.candles[d.candles.length-1].close,h='';
@@ -2215,6 +2378,20 @@ function draw(){
     var x=X(e.time);if(x==null||x<0||x>right)return;
     ctx.strokeStyle='rgba(212,179,106,.7)';ctx.setLineDash([4,4]);ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x+.5,0);ctx.lineTo(x+.5,h);ctx.stroke();ctx.setLineDash([]);
     ctx.save();ctx.translate(x-3,6);ctx.rotate(Math.PI/2);ctx.fillStyle='rgba(212,179,106,.95)';ctx.font='11px sans-serif';ctx.fillText('USD '+e.title,0,0);ctx.restore()});
+  var P=d.plan;
+  if(st.ind.plan&&P&&P.side){
+    var last=d.candles[d.candles.length-1],x0=X(last.time);if(x0==null)x0=right-60;x0=Math.min(Math.max(0,x0),right-20);
+    var yE=Y(P.entry),yS=Y(P.sl),y2=Y(P.tp2.price),y1=Y(P.tp1.price);
+    if(yE!=null&&yS!=null&&y2!=null){
+      ctx.fillStyle='rgba(56,217,169,.10)';ctx.fillRect(x0,Math.min(yE,y2),right-x0,Math.abs(y2-yE));
+      ctx.fillStyle='rgba(255,111,89,.12)';ctx.fillRect(x0,Math.min(yE,yS),right-x0,Math.abs(yS-yE));
+      ctx.lineWidth=1;ctx.setLineDash([]);
+      [[yE,'#eae4d6'],[yS,'#ff6f59'],[y2,'#38d9a9']].forEach(function(l){ctx.strokeStyle=l[1];ctx.beginPath();ctx.moveTo(x0,l[0]+.5);ctx.lineTo(right,l[0]+.5);ctx.stroke()});
+      if(y1!=null){ctx.strokeStyle='#38d9a9';ctx.setLineDash([5,4]);ctx.beginPath();ctx.moveTo(x0,y1+.5);ctx.lineTo(right,y1+.5);ctx.stroke();ctx.setLineDash([])}
+      ctx.fillStyle='rgba(234,228,214,.9)';ctx.font='11px sans-serif';
+      ctx.fillText('R:R '+P.tp2.rr.toFixed(1)+' · '+(P.side>0?'شراء':'بيع'),x0+6,Math.min(yE,y2)+13);
+    }
+  }
   st.drawings.forEach(function(g){drawShape(g,right,false)});
   if(st.pending&&st.hover)drawShape(Object.assign({},st.pending,{p2:st.hover}),right,true);
   ctx.restore();
