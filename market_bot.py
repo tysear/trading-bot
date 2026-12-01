@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v5.4 (web)
+Quant Trading Bot v5.5 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -2037,7 +2037,7 @@ CHART_HTML = r"""<!DOCTYPE html>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
   :root{
-    --bg:#0b1317;--panel:#101b21;--raise:#16252d;--hair:#243640;--bone:#eae4d6;--mute:#7f929b;--dim:#4c5f68;
+    --bg:#0b1317;--panel:#101b21;--raise:#16252d;--hair:#223540;--bone:#eae4d6;--mute:#8a9ba3;--dim:#51646d;
     --buy:#38d9a9;--sell:#ff6f59;--wait:#d4b36a;
     --ff:"IBM Plex Sans Arabic",Tahoma,"Segoe UI",system-ui,sans-serif;
   }
@@ -2047,69 +2047,79 @@ CHART_HTML = r"""<!DOCTYPE html>
   button{cursor:pointer}
   :focus-visible{outline:2px solid var(--wait);outline-offset:2px}
   .n{direction:ltr;unicode-bidi:isolate;font-variant-numeric:tabular-nums}
-  #app{display:grid;grid-template-columns:minmax(0,1fr) 300px;height:100%}
-  #side{background:var(--panel);border-inline-start:1px solid var(--hair);display:flex;flex-direction:column;min-height:0}
-  #stage{display:flex;flex-direction:column;min-width:0;min-height:0}
-
-  /* الشريط العلوي */
-  #head{display:flex;flex-wrap:wrap;align-items:center;gap:10px 22px;padding:10px 14px;border-bottom:1px solid var(--hair);background:var(--panel)}
-  #titleBox{display:flex;align-items:baseline;gap:12px}
-  #title{font-size:20px;font-weight:600}
-  #priceBig{font-size:26px;font-weight:500}
-  #chg{font-size:13px}
   .up{color:var(--buy)}.dn{color:var(--sell)}
-  #sigBox{display:flex;align-items:center;gap:16px;flex-basis:100%;padding-top:2px}
-  #sigLabel{font-size:18px;font-weight:600;min-width:92px}
-  .gauge{direction:ltr;position:relative;display:flex;gap:3px;width:260px;flex:none;padding-top:8px}
-  .gauge i{flex:1;height:7px;border-radius:2px;background:var(--hair);transition:background .4s}
-  .gauge .nd{position:absolute;top:0;width:0;height:0;border-inline:5px solid transparent;border-top:6px solid var(--bone);transform:translateX(-5px);transition:left .55s cubic-bezier(.3,1.4,.5,1)}
-  #sigWhy{flex:1;min-width:0;color:var(--mute);font-size:12px;line-height:1.7}
-  #tfs button,.chip{background:transparent;border:1px solid var(--hair);border-radius:4px;padding:4px 10px;font-size:13px;color:var(--mute)}
-  #tfs button.on,.chip.on{background:var(--bone);color:var(--bg);border-color:var(--bone)}
-  #chips{display:flex;gap:6px;flex-wrap:wrap}
+  #app{display:grid;grid-template-columns:minmax(0,1fr) 280px;height:100%}
+  #stage{display:flex;flex-direction:column;min-width:0;min-height:0;position:relative}
+  #side{background:var(--panel);border-inline-start:1px solid var(--hair);display:flex;flex-direction:column;min-height:0}
+
+  /* الشريط العلوي: صف واحد هادئ */
+  #head{display:flex;align-items:center;gap:8px 18px;padding:9px 14px;border-bottom:1px solid var(--hair);background:var(--panel);flex-wrap:wrap}
+  #titleBox{display:flex;align-items:baseline;gap:10px}
+  #title{font-size:17px;font-weight:600}
+  #priceBig{font-size:24px;font-weight:500}
+  #chg{font-size:13px}
+  .seg{display:inline-flex;border:1px solid var(--hair);border-radius:6px;overflow:hidden}
+  .seg button{background:transparent;border:0;padding:5px 11px;font-size:13px;color:var(--mute);border-inline-start:1px solid var(--hair)}
+  .seg button:first-child{border-inline-start:0}
+  .seg button.on{background:var(--bone);color:var(--bg)}
+  #sigBox{display:flex;align-items:center;gap:10px;margin-inline-start:auto}
+  #sigLabel{font-size:15px;font-weight:600;min-width:74px;text-align:end}
+  .gauge{direction:ltr;position:relative;display:flex;gap:2px;width:120px;padding-top:7px}
+  .gauge i{flex:1;height:5px;border-radius:2px;background:var(--hair);transition:background .4s}
+  .gauge .nd{position:absolute;top:0;width:0;height:0;border-inline:4px solid transparent;border-top:5px solid var(--bone);transform:translateX(-4px);transition:left .55s cubic-bezier(.3,1.4,.5,1)}
+  .btn{background:transparent;border:1px solid var(--hair);border-radius:6px;padding:5px 11px;font-size:13px;color:var(--mute);text-decoration:none;display:inline-block}
+  .btn:hover{color:var(--bone)}
+  .btn.on{background:var(--bone);color:var(--bg);border-color:var(--bone)}
+  #sideBtn{display:none}
+  #layers{position:absolute;top:50px;inset-inline-start:14px;z-index:30;background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px;width:250px;display:none;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+  #layers.show{display:block}
+  #layers h4{margin:0 0 6px;font-size:12px;font-weight:500;color:var(--mute)}
+  #layers .grp{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+  #layers .grp:last-child{margin-bottom:0}
 
   /* الرسم */
   #body{flex:1;min-height:0;display:flex}
-  #rail{width:44px;background:var(--panel);border-inline-end:1px solid var(--hair);display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 0}
-  #rail button{width:34px;height:34px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--mute);display:grid;place-items:center}
+  #rail{width:42px;background:var(--panel);border-inline-end:1px solid var(--hair);display:flex;flex-direction:column;align-items:center;gap:3px;padding:8px 0}
+  #rail button{width:32px;height:32px;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--mute);display:grid;place-items:center}
   #rail button:hover{color:var(--bone)}
   #rail button.on{background:var(--raise);color:var(--wait);border-color:var(--hair)}
-  #rail svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
-  #rail hr{width:22px;border:0;border-top:1px solid var(--hair);margin:4px 0}
+  #rail svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+  #rail hr{width:20px;border:0;border-top:1px solid var(--hair);margin:4px 0}
   #wrap{flex:1;min-width:0;display:flex;flex-direction:column;direction:ltr}
   #legend{direction:ltr;font-size:12px;color:var(--mute);padding:5px 12px;min-height:26px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #legend b{color:var(--bone);font-weight:500}
   #mainBox{position:relative;flex:3;min-height:200px}
   #main,#rsiBox,#macdBox{width:100%;height:100%}
   #ov{position:absolute;left:0;top:0;pointer-events:none}
-  #rsiWrap{flex:.8;min-height:70px;position:relative;border-top:1px solid var(--hair)}
-  #macdWrap{flex:.9;min-height:70px;position:relative;border-top:1px solid var(--hair)}
+  #rsiWrap,#macdWrap{flex:.6;min-height:70px;position:relative;border-top:1px solid var(--hair);display:none}
   .tag{position:absolute;left:8px;top:3px;font-size:11px;color:var(--mute);z-index:3;pointer-events:none}
   #msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;color:var(--mute);z-index:5;direction:rtl;background:rgba(11,19,23,.9);line-height:1.9}
-  #zones{display:flex;flex-wrap:wrap;gap:6px 8px;padding:6px 12px;border-top:1px solid var(--hair);background:var(--panel);font-size:12px;color:var(--mute);direction:rtl}
-  #zones .z{border:1px solid var(--hair);border-radius:4px;padding:2px 8px}
-  #zones .z.u{border-color:rgba(56,217,169,.5)}#zones .z.d{border-color:rgba(255,111,89,.5)}
-  #plan{position:absolute;left:10px;top:8px;width:272px;max-height:calc(100% - 16px);overflow-y:auto;z-index:4;background:rgba(16,27,33,.94);border:1px solid var(--hair);border-radius:6px;direction:rtl;font-size:12px;line-height:1.7;backdrop-filter:blur(3px)}
-  #plan .ph{display:flex;justify-content:space-between;align-items:center;padding:7px 10px;cursor:pointer;font-weight:600}
-  #plan .pb{padding:2px 10px 9px;border-top:1px solid var(--hair)}
-  #plan.col .pb{display:none}
-  #plan table{width:100%;border-collapse:collapse}
-  #plan td{padding:2px 0}#plan td:last-child{text-align:end;white-space:nowrap;padding-inline-start:8px}
-  #plan .q{display:inline-block;padding:0 7px;border-radius:3px;border:1px solid var(--hair)}
-  #plan input{width:72px;background:var(--bg);border:1px solid var(--hair);border-radius:3px;padding:2px 5px;direction:ltr;text-align:end;font-size:12px}
-  #plan .sz{margin-top:6px}
-  #plan summary{cursor:pointer;color:var(--mute);margin-top:6px}
-  #plan .dt[open] summary{margin-bottom:2px}
-  #plan .nt{color:var(--mute);margin-top:5px}
-  #plan .tiny{color:var(--dim);font-size:11px;margin-top:5px}
-  #hintbar{font-size:12px;color:var(--mute);padding:5px 14px;border-top:1px solid var(--hair);background:var(--panel);min-height:26px}
+  #toast{position:absolute;top:8px;left:50%;transform:translateX(-50%);background:var(--raise);border:1px solid var(--hair);border-radius:6px;padding:5px 12px;font-size:12px;z-index:6;display:none;direction:rtl}
 
-  /* قائمة الأصول */
+  /* شريط الخطة المثبت أسفل الشارت */
+  #planWrap{background:var(--panel);border-top:1px solid var(--hair)}
+  #planbar{display:flex;align-items:center;gap:6px 16px;padding:8px 14px;font-size:13px;white-space:nowrap;overflow-x:auto}
+  #planbar .sd{font-weight:600;font-size:15px}
+  #planbar .k{color:var(--mute)}
+  #planbar .q{padding:0 8px;border-radius:3px;border:1px solid}
+  #planbar .more{margin-inline-start:auto;flex:none}
+  #plan{display:none;border-top:1px solid var(--hair);padding:12px 16px;max-height:36vh;overflow-y:auto;font-size:13px;line-height:1.8}
+  #plan.open{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px 28px}
+  #plan h5{margin:0 0 4px;font-size:12px;font-weight:500;color:var(--mute)}
+  #plan table{width:100%;border-collapse:collapse}
+  #plan td{padding:2px 0}#plan td:last-child{text-align:end;white-space:nowrap;padding-inline-start:10px}
+  #plan input{width:84px;background:var(--bg);border:1px solid var(--hair);border-radius:4px;padding:3px 6px;direction:ltr;text-align:end;font-size:13px}
+  #plan .nt{color:var(--mute)}
+  #plan .tiny{color:var(--dim);font-size:11px}
+  #plan .zl span{display:inline-block;margin:2px 0 2px 6px;padding:1px 8px;border:1px solid var(--hair);border-radius:4px;font-size:12px}
+  #plan .zl .u{border-color:rgba(56,217,169,.5)}#plan .zl .d{border-color:rgba(255,111,89,.5)}
+
+  /* الأصول */
   #sideHead{display:flex;gap:6px;padding:10px;border-bottom:1px solid var(--hair)}
-  #sideHead input{flex:1;min-width:0;background:var(--bg);border:1px solid var(--hair);border-radius:4px;padding:6px 8px;direction:ltr;text-transform:uppercase;font-size:13px}
-  #sideHead button{background:var(--raise);border:1px solid var(--hair);border-radius:4px;padding:0 10px;color:var(--bone)}
+  #sideHead input{flex:1;min-width:0;background:var(--bg);border:1px solid var(--hair);border-radius:6px;padding:6px 8px;direction:ltr;text-transform:uppercase;font-size:13px}
+  #sideHead button{background:var(--raise);border:1px solid var(--hair);border-radius:6px;padding:0 10px;color:var(--bone)}
   #list{flex:1;overflow-y:auto;min-height:0}
-  .row{display:grid;grid-template-columns:1fr auto;gap:2px 10px;padding:10px 12px;border-bottom:1px solid var(--hair);border-inline-start:3px solid transparent;cursor:pointer;position:relative}
+  .row{display:grid;grid-template-columns:1fr auto;gap:1px 10px;padding:9px 12px;border-bottom:1px solid var(--hair);border-inline-start:3px solid transparent;cursor:pointer;position:relative}
   .row:hover{background:var(--raise)}
   .row.act{background:var(--raise);border-inline-start-color:var(--wait)}
   .row .nm{font-weight:500;font-size:14px}
@@ -2122,24 +2132,18 @@ CHART_HTML = r"""<!DOCTYPE html>
   .row .x{position:absolute;inset-inline-end:2px;top:2px;border:0;background:transparent;color:var(--dim);font-size:15px;display:none}
   #list.edit .x{display:block}
   #sideFoot{padding:9px 12px;border-top:1px solid var(--hair);font-size:11px;color:var(--dim);line-height:1.7}
-  #sideBtn{display:none}
   @media (max-width:900px){
-    #head{gap:6px 10px;padding:8px 10px}
-    #title{font-size:16px}#priceBig{font-size:20px}
-    #chips{flex-wrap:nowrap;overflow-x:auto;width:100%;padding-bottom:2px}
-    #chips .chip{flex:none}
-    #zones{flex-wrap:nowrap;overflow-x:auto;white-space:nowrap}
-    #zones .z{flex:none}
-    #sigWhy{display:none}
-    #plan{width:min(236px,70vw)}
     #app{grid-template-columns:minmax(0,1fr)}
-    #side{position:fixed;inset:0 0 0 auto;width:min(86vw,320px);z-index:20;transform:translateX(100%);transition:transform .25s}
+    #side{position:fixed;inset:0 0 0 auto;width:min(86vw,320px);z-index:40;transform:translateX(100%);transition:transform .25s}
     body.open #side{transform:none}
     #sideBtn{display:inline-block}
-    #sigBox{flex-wrap:wrap;gap:6px 12px}
+    #head{padding:8px 10px;gap:6px 10px}
+    #title{font-size:15px}#priceBig{font-size:19px}
+    #sigBox{margin-inline-start:0;width:100%;justify-content:space-between}
     .gauge{width:150px}
-    #sigWhy{flex-basis:100%}
-    #rail{width:38px}
+    #rail{width:36px}#rail button{width:30px;height:30px}
+    #layers{inset-inline-start:8px;inset-inline-end:8px;width:auto}
+    #plan.open{max-height:42vh}
   }
   @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style></head><body>
@@ -2147,11 +2151,18 @@ CHART_HTML = r"""<!DOCTYPE html>
 <div id="stage">
   <div id="head">
     <div id="titleBox"><span id="title" class="n">XRP-USD</span><span id="priceBig" class="n">-</span><span id="chg" class="n"></span></div>
-    <span id="tfs"></span>
-    <div id="chips"><button class="chip" data-ind="ema">EMA</button><button class="chip" data-ind="bb">BB</button><button class="chip" data-ind="vol">حجم</button>
-      <button class="chip" data-ind="plan">الخطة</button><button class="chip" data-ind="smc">SMC</button><button class="chip" data-ind="news">أخبار</button><button class="chip" data-ind="sub">RSI/MACD</button></div>
-    <button class="chip" id="sideBtn">الأصول</button><a class="chip" id="back" href="/dashboard" style="text-decoration:none">اللوحة</a>
-    <div id="sigBox"><span id="sigLabel">-</span><div class="gauge" id="gauge"><i></i><i></i><i></i><i></i><i></i><b class="nd"></b></div><div id="sigWhy"></div></div>
+    <span class="seg" id="tfs"></span>
+    <div id="sigBox"><span id="sigLabel">-</span><div class="gauge" id="gauge"><i></i><i></i><i></i><i></i><i></i><b class="nd"></b></div></div>
+    <button class="btn" id="layBtn">الطبقات ▾</button>
+    <button class="btn" id="sideBtn">الأصول</button>
+    <a class="btn" id="back" href="/dashboard">اللوحة</a>
+  </div>
+  <div id="layers">
+    <h4>مستوى التفاصيل</h4>
+    <div class="grp"><span class="seg"><button data-mode="clean">نظيف</button><button data-mode="full">تفصيلي</button></span></div>
+    <h4>الطبقات</h4>
+    <div class="grp"><button class="btn" data-ind="plan">الخطة</button><button class="btn" data-ind="smc">SMC</button><button class="btn" data-ind="news">الأخبار</button>
+      <button class="btn" data-ind="ema">EMA</button><button class="btn" data-ind="bb">BB</button><button class="btn" data-ind="vol">الحجم</button><button class="btn" data-ind="sub">RSI/MACD</button></div>
   </div>
   <div id="body">
     <div id="rail">
@@ -2166,13 +2177,12 @@ CHART_HTML = r"""<!DOCTYPE html>
     </div>
     <div id="wrap">
       <div id="legend">&nbsp;</div>
-      <div id="mainBox"><div id="main"></div><canvas id="ov"></canvas><div id="msg">جارٍ التحميل…</div><div id="plan"></div></div>
+      <div id="mainBox"><div id="main"></div><canvas id="ov"></canvas><div id="toast"></div><div id="msg">جارٍ التحميل…</div></div>
       <div id="rsiWrap"><div class="tag">RSI 14</div><div id="rsiBox"></div></div>
       <div id="macdWrap"><div class="tag">MACD 12/26/9</div><div id="macdBox"></div></div>
     </div>
   </div>
-  <div id="zones"></div>
-  <div id="hintbar"></div>
+  <div id="planWrap"><div id="planbar"></div><div id="plan"></div></div>
 </div>
 <aside id="side">
   <div id="sideHead"><input id="sym" placeholder="أضف رمزاً مثل SOL-USD" aria-label="رمز"><button id="go">إضافة</button><button id="edit">تحرير</button></div>
@@ -2194,24 +2204,26 @@ var LABEL=['بيع قوي','بيع حذر','محايد','شراء حذر','شر�
 var COL=['#ff6f59','#ff6f59','#d4b36a','#38d9a9','#38d9a9'];
 var OPA=[1,.55,1,.55,1];
 var st={sym:(qs.get('symbol')||'XRP-USD').toUpperCase(),tf:qs.get('tf')||'1h',tool:'cursor',pending:null,hover:null,data:null,
-        ind:{ema:true,bb:false,vol:true,smc:true,news:true,sub:true,plan:true},drawings:[],list:[],sig:{},busy:false};
+        ind:{ema:true,bb:false,vol:true,smc:true,news:true,sub:false,plan:true},mode:'clean',planOpen:false,
+        drawings:[],list:[],sig:{},busy:false,why:[]};
 if(TFS.indexOf(st.tf)<0)st.tf='1h';
 var OFF=-new Date().getTimezoneOffset()*60;
 var tz=function(t){return t+OFF};
 function lsGet(k,def){try{var v=JSON.parse(localStorage.getItem(k));return v==null?def:v}catch(e){return def}}
 function lsSet(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
-var sv=lsGet('chart_ind',null);if(sv)for(var k in sv)if(k in st.ind)st.ind[k]=!!sv[k];
+var sv=lsGet('chart_ind2',null);if(sv)for(var k in sv)if(k in st.ind)st.ind[k]=!!sv[k];
+st.mode=lsGet('chart_mode','clean')==='full'?'full':'clean';
 st.list=lsGet('chart_list',null);if(!st.list||!st.list.length)st.list=DEF_LIST.slice();
 if(st.list.indexOf(st.sym)<0)st.list.unshift(st.sym);
 $('back').href='/dashboard'+(token?'?token='+encodeURIComponent(token):'');
 function showMsg(t){var m=$('msg');if(t){m.textContent=t;m.style.display='flex'}else m.style.display='none'}
-function setHint(t){$('hintbar').textContent=t||'الرسم: اختر أداة من الشريط الجانبي ثم انقر على الشارت (الخط والمستطيل نقرتان). الرسومات تُحفظ في متصفحك فقط.'}
-setHint('');
-if(window.innerWidth<900)setTimeout(function(){var p=$('plan');if(p)p.classList.add('col')},0);
+var toastT=null;
+function toast(t){var e=$('toast');if(!t){e.style.display='none';return}e.textContent=t;e.style.display='block';clearTimeout(toastT);toastT=setTimeout(function(){e.style.display='none'},4000)}
 function fmtP(p){if(p==null||!isFinite(p))return '-';var a=Math.abs(p);return a>=1000?p.toFixed(2):a>=10?p.toFixed(3):a>=1?p.toFixed(4):p.toFixed(6)}
 function dispName(s){return NAMES[s]||s.replace('-USD','')}
+function num(v,d){return (v==null||!isFinite(v))?'-':Number(v).toFixed(d==null?2:d)}
 
-// ===== الإشارة (الميزان) =====
+// ===== الميزان =====
 function miniHTML(lv){var h='';for(var i=0;i<5;i++)h+='<i'+(i===lv?' class="on" style="background:'+COL[i]+';opacity:'+OPA[i]+'"':'')+'></i>';return '<span class="mini">'+h+'</span>'}
 function setGauge(action,score,reasons,note){
   var lv=LV[action];if(lv==null){$('sigLabel').textContent='-';return}
@@ -2219,8 +2231,7 @@ function setGauge(action,score,reasons,note){
   for(var i=0;i<5;i++){g[i].style.background=i===lv?COL[i]:'';g[i].style.opacity=i===lv?OPA[i]:1}
   g[5].style.left=(lv*20+10)+'%';
   var l=$('sigLabel');l.textContent=LABEL[lv];l.style.color=COL[lv];
-  var why=(score!=null?'الدرجة '+(score>0?'+':'')+score+' من ±4 — ':'')+(reasons||[]).join('، ')+(note?' — '+note:'');
-  $('sigWhy').textContent=why;
+  st.why=[(score!=null?'الدرجة '+(score>0?'+':'')+score+' من ±4':'')].concat(reasons||[]).concat(note?[note]:[]).filter(Boolean);
 }
 
 if(typeof LightweightCharts==='undefined'){
@@ -2228,19 +2239,19 @@ if(typeof LightweightCharts==='undefined'){
   return;
 }
 var LC=LightweightCharts;
-var common={layout:{background:{color:'#0b1317'},textColor:'#7f929b',fontFamily:'IBM Plex Sans Arabic, Tahoma, sans-serif'},
-  grid:{vertLines:{color:'rgba(36,54,64,.45)'},horzLines:{color:'rgba(36,54,64,.45)'}},
-  crosshair:{mode:LC.CrosshairMode.Normal},rightPriceScale:{borderColor:'#243640'},
-  timeScale:{borderColor:'#243640',timeVisible:true,secondsVisible:false,rightOffset:6},handleScroll:true,handleScale:true};
+var common={layout:{background:{color:'#0b1317'},textColor:'#8a9ba3',fontFamily:'IBM Plex Sans Arabic, Tahoma, sans-serif'},
+  grid:{vertLines:{color:'rgba(34,53,64,.35)'},horzLines:{color:'rgba(34,53,64,.35)'}},
+  crosshair:{mode:LC.CrosshairMode.Normal},rightPriceScale:{borderColor:'#223540'},
+  timeScale:{borderColor:'#223540',timeVisible:true,secondsVisible:false,rightOffset:6},handleScroll:true,handleScale:true};
 var chart=LC.createChart($('main'),Object.assign({autoSize:true},common));
 var rsiC=LC.createChart($('rsiBox'),Object.assign({autoSize:true},common));
 var macdC=LC.createChart($('macdBox'),Object.assign({autoSize:true},common));
 var candle=chart.addCandlestickSeries({upColor:'#38d9a9',downColor:'#ff6f59',borderVisible:false,wickUpColor:'#38d9a9',wickDownColor:'#ff6f59'});
 var vol=chart.addHistogramSeries({priceFormat:{type:'volume'},priceScaleId:'vol',lastValueVisible:false,priceLineVisible:false});
-chart.priceScale('vol').applyOptions({scaleMargins:{top:.82,bottom:0}});
+chart.priceScale('vol').applyOptions({scaleMargins:{top:.85,bottom:0}});
 var ln=function(col,w,dash){return chart.addLineSeries({color:col,lineWidth:w||1,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false,lineStyle:dash||0})};
 var ema20=ln('#d4b36a',1),ema50=ln('#7fb4c9',1),ema200=ln('#b69ad6',2);
-var bbU=ln('rgba(127,146,155,.8)',1,2),bbM=ln('rgba(127,146,155,.5)',1,1),bbL=ln('rgba(127,146,155,.8)',1,2);
+var bbU=ln('rgba(138,155,163,.8)',1,2),bbM=ln('rgba(138,155,163,.5)',1,1),bbL=ln('rgba(138,155,163,.8)',1,2);
 var rsiS=rsiC.addLineSeries({color:'#d4b36a',lineWidth:1,priceLineVisible:false});
 rsiS.createPriceLine({price:70,color:'#ff6f59',lineWidth:1,lineStyle:2,axisLabelVisible:false});
 rsiS.createPriceLine({price:30,color:'#38d9a9',lineWidth:1,lineStyle:2,axisLabelVisible:false});
@@ -2255,14 +2266,32 @@ var priceLines=[];
 function tv(arr){return (arr||[]).map(function(p){return {time:tz(p.time),value:p.value}})}
 function setPrecision(c){var last=c.length?c[c.length-1].close:1,a=Math.abs(last),d=a>=1000?2:a>=10?3:a>=1?4:6;
   candle.applyOptions({priceFormat:{type:'price',precision:d,minMove:Math.pow(10,-d)}})}
-
 function headPrice(c){
   if(!c)return;
-  var base=st.data&&st.data.candles.length?st.data.candles[0]:c;
   $('priceBig').textContent=fmtP(c.close);
   var chg=c.open?((c.close-c.open)/c.open*100):0;
   var e=$('chg');e.textContent=(chg>=0?'+':'')+chg.toFixed(2)+'%';e.className='n '+(chg>=0?'up':'dn');
   $('priceBig').className='n '+(c.close>=c.open?'up':'dn');
+}
+
+// ===== ترشيح الطبقات حسب مستوى التفاصيل =====
+function lastClose(){var d=st.data;return d&&d.candles.length?d.candles[d.candles.length-1].close:0}
+function visZones(){
+  var d=st.data;if(!d)return [];var z=d.zones||[];if(st.mode==='full')return z;
+  var px=lastClose();
+  return z.filter(function(q){return Math.abs((q.low+q.high)/2-px)/px<=.03})
+    .sort(function(a,b){return Math.abs((a.low+a.high)/2-px)-Math.abs((b.low+b.high)/2-px)}).slice(0,2);
+}
+function visLiquidity(){
+  var d=st.data;if(!d)return [];var L=d.liquidity||[];if(st.mode==='full')return L;
+  var px=lastClose(),up=L.filter(function(z){return z.level>px}).sort(function(a,b){return a.level-b.level})[0],
+      dn=L.filter(function(z){return z.level<=px}).sort(function(a,b){return b.level-a.level})[0];
+  return [up,dn].filter(Boolean);
+}
+function visMarkers(){
+  var d=st.data;if(!d)return [];var m=d.markers||[];
+  if(st.mode==='full')return m;
+  return m.filter(function(x){return x.kind!=='SWP'}).slice(-6);
 }
 
 function render(first){
@@ -2270,7 +2299,7 @@ function render(first){
   var range=null;if(!first){try{range=chart.timeScale().getVisibleLogicalRange()}catch(e){}}
   var cs=d.candles.map(function(c){return {time:tz(c.time),open:c.open,high:c.high,low:c.low,close:c.close}});
   setPrecision(d.candles);candle.setData(cs);
-  vol.setData(d.candles.map(function(c){return {time:tz(c.time),value:c.volume,color:c.close>=c.open?'rgba(56,217,169,.35)':'rgba(255,111,89,.35)'}}));
+  vol.setData(d.candles.map(function(c){return {time:tz(c.time),value:c.volume,color:c.close>=c.open?'rgba(56,217,169,.3)':'rgba(255,111,89,.3)'}}));
   ema20.setData(tv(d.ema20));ema50.setData(tv(d.ema50));ema200.setData(tv(d.ema200));
   bbU.setData(tv(d.bb_upper));bbM.setData(tv(d.bb_mid));bbL.setData(tv(d.bb_lower));
   rsiS.setData(tv(d.rsi));
@@ -2278,60 +2307,77 @@ function render(first){
   mL.setData(tv(d.macd));mS.setData(tv(d.macd_signal));
   applyVis();
   priceLines.forEach(function(pl){try{candle.removePriceLine(pl)}catch(e){}});priceLines=[];
+  var full=st.mode==='full';
   if(st.ind.smc){
-    (d.liquidity||[]).forEach(function(z){priceLines.push(candle.createPriceLine({price:z.level,color:z.side==='above'?'rgba(255,111,89,.8)':'rgba(56,217,169,.8)',lineWidth:1,lineStyle:2,axisLabelVisible:true,title:(z.side==='above'?'سيولة ↑':'سيولة ↓')+(z.equal?' =':'')}))});
-    if(d.equilibrium!=null)priceLines.push(candle.createPriceLine({price:d.equilibrium,color:'rgba(234,228,214,.7)',lineWidth:1,lineStyle:1,axisLabelVisible:true,title:'EQ'}));
-    candle.setMarkers((d.markers||[]).map(function(m){var bull=m.dir>0;
+    visLiquidity().forEach(function(z){priceLines.push(candle.createPriceLine({price:z.level,color:z.level>lastClose()?'rgba(255,111,89,.55)':'rgba(56,217,169,.55)',lineWidth:1,lineStyle:2,
+      axisLabelVisible:full,title:full?((z.level>lastClose()?'سيولة ↑':'سيولة ↓')+(z.equal?' =':'')):''}))});
+    if(full&&d.equilibrium!=null)priceLines.push(candle.createPriceLine({price:d.equilibrium,color:'rgba(234,228,214,.6)',lineWidth:1,lineStyle:1,axisLabelVisible:true,title:'EQ'}));
+    candle.setMarkers(visMarkers().map(function(m){var bull=m.dir>0;
       return {time:tz(m.time),position:bull?'belowBar':'aboveBar',color:m.kind==='SWP'?'#d4b36a':(bull?'#38d9a9':'#ff6f59'),
         shape:m.kind==='SWP'?'square':(m.kind==='CHoCH'?'circle':(bull?'arrowUp':'arrowDown')),text:m.kind}}));
   }else candle.setMarkers([]);
   var P=d.plan;
   if(st.ind.plan&&P&&P.side){
-    var pl=function(price,col,title,st2){priceLines.push(candle.createPriceLine({price:price,color:col,lineWidth:1,lineStyle:st2,axisLabelVisible:true,title:title}))};
+    var pl=function(price,col,title,s2){priceLines.push(candle.createPriceLine({price:price,color:col,lineWidth:1,lineStyle:s2,axisLabelVisible:true,title:title}))};
     pl(P.entry,'#eae4d6','دخول',0);pl(P.sl,'#ff6f59','وقف',0);
-    pl(P.tp1.price,'#38d9a9','هدف 1 · '+P.tp1.rr.toFixed(1)+'R',2);pl(P.tp2.price,'#38d9a9','هدف 2 · '+P.tp2.rr.toFixed(1)+'R',2);
-    if(P.limit)pl(P.limit.entry,'#d4b36a','دخول عند التراجع',1);
+    pl(P.tp1.price,'#38d9a9','هدف 1',2);pl(P.tp2.price,'#38d9a9','هدف 2',2);
   }
-  if(first){chart.timeScale().setVisibleLogicalRange({from:Math.max(0,cs.length-110),to:cs.length+6})}
+  if(first){chart.timeScale().setVisibleLogicalRange({from:Math.max(0,cs.length-100),to:cs.length+8})}
   else if(range){try{chart.timeScale().setVisibleLogicalRange(range)}catch(e){}}
   headPrice(d.candles[d.candles.length-1]);
-  paintZones();paintPlan();
   var s=d.signal;if(s){setGauge(s.action,s.score,s.reasons,s.note);st.sig[st.sym]=s.action;paintList()}
-  dirty=true;
+  paintPlan();dirty=true;
 }
 function applyVis(){
   var i=st.ind;[ema20,ema50,ema200].forEach(function(s){s.applyOptions({visible:i.ema})});
   [bbU,bbM,bbL].forEach(function(s){s.applyOptions({visible:i.bb})});vol.applyOptions({visible:i.vol});
   $('rsiWrap').style.display=$('macdWrap').style.display=i.sub?'block':'none';
   document.querySelectorAll('[data-ind]').forEach(function(b){b.classList.toggle('on',!!st.ind[b.dataset.ind])});
+  document.querySelectorAll('[data-mode]').forEach(function(b){b.classList.toggle('on',b.dataset.mode===st.mode)});
 }
 
-function num(v,d){return (v==null||!isFinite(v))?'-':Number(v).toFixed(d==null?2:d)}
+// ===== شريط الخطة المثبت =====
 function paintPlan(){
-  var el=$('plan'),d=st.data,P=d&&d.plan;
-  if(!st.ind.plan||!P){el.style.display='none';return}
-  el.style.display='block';
-  var colp=P.side>0?'#38d9a9':P.side<0?'#ff6f59':'#d4b36a';
-  var h='<div class="ph" id="phd"><span>خطة الصفقة · <span style="color:'+colp+'">'+(P.side>0?'شراء':P.side<0?'بيع':'انتظار')+'</span></span><span>'+(el.classList.contains('col')?'＋':'－')+'</span></div><div class="pb">';
+  var d=st.data,P=d&&d.plan,bar=$('planbar'),box=$('plan');
+  if(!d){bar.innerHTML='';box.className='';return}
+  if(!st.ind.plan||!P){bar.innerHTML='<span class="k">الخطة مخفية. فعّلها من «الطبقات».</span>';box.className='';box.innerHTML='';return}
+  var h='',det='';
+  var more='<button class="btn more" id="planMore">'+(st.planOpen?'إخفاء ▴':'التفاصيل ▾')+'</button>';
   if(!P.side){
-    h+='<div class="nt">'+(P.note||'لا ميزة واضحة الآن.')+'</div>';
-    if(P.watch_up!=null)h+='<div>إغلاق ثابت فوق <b class="n">'+fmtP(P.watch_up)+'</b> يفتح سيناريو شراء.</div>';
-    if(P.watch_down!=null)h+='<div>إغلاق ثابت تحت <b class="n">'+fmtP(P.watch_down)+'</b> يفتح سيناريو بيع.</div>';
-    h+='<div class="tiny">مستويات مراقبة وليست توصية.</div></div>';el.innerHTML=h;wirePlan();return;
+    h='<span class="sd" style="color:#d4b36a">انتظار</span><span class="k">لا ميزة واضحة الآن</span>'+
+      (P.watch_up!=null?'<span>فوق <b class="n">'+fmtP(P.watch_up)+'</b> يفتح شراء</span>':'')+
+      (P.watch_down!=null?'<span>تحت <b class="n">'+fmtP(P.watch_down)+'</b> يفتح بيع</span>':'')+more;
+    det='<div><h5>لماذا الانتظار</h5><div class="nt">'+(P.note||'الاتجاه والزخم غير متفقين بما يكفي.')+'</div></div>'+whyBlock()+tinyBlock();
+  }else{
+    var colp=P.side>0?'#38d9a9':'#ff6f59',qc=P.quality==='جيدة'?'#38d9a9':P.quality==='ضعيفة'?'#ff6f59':'#d4b36a';
+    h='<span class="sd" style="color:'+colp+'">'+(P.side>0?'شراء':'بيع')+'</span>'+
+      '<span><span class="k">دخول</span> <b class="n">'+fmtP(P.entry)+'</b></span>'+
+      '<span style="color:#ff6f59"><span class="k">وقف</span> <b class="n">'+fmtP(P.sl)+'</b> <span class="n">(−'+P.risk_pct.toFixed(2)+'%)</span></span>'+
+      '<span style="color:#38d9a9"><span class="k">هدف 1</span> <b class="n">'+fmtP(P.tp1.price)+'</b> <span class="n">'+P.tp1.rr.toFixed(1)+'R</span></span>'+
+      '<span style="color:#38d9a9"><span class="k">هدف 2</span> <b class="n">'+fmtP(P.tp2.price)+'</b> <span class="n">'+P.tp2.rr.toFixed(1)+'R</span></span>'+
+      '<span class="q" style="color:'+qc+';border-color:'+qc+'">'+P.quality+'</span>'+more;
+    var acc=lsGet('plan_acc',{bal:1000,risk:1});
+    det='<div><h5>مستويات الصفقة</h5><table class="n"><tr><td>الدخول الآن</td><td>'+fmtP(P.entry)+'</td></tr>'+
+      (P.limit?'<tr><td>دخول عند التراجع <bdi>('+P.limit.kind+')</bdi></td><td>'+fmtP(P.limit.entry)+'</td></tr>':'')+
+      '<tr><td>وقف الخسارة</td><td>'+fmtP(P.sl)+'</td></tr>'+
+      '<tr><td>الهدف 1 <bdi>('+P.tp1.basis+')</bdi></td><td>'+fmtP(P.tp1.price)+' · '+P.tp1.rr.toFixed(1)+'R</td></tr>'+
+      '<tr><td>الهدف 2 <bdi>('+P.tp2.basis+')</bdi></td><td>'+fmtP(P.tp2.price)+' · '+P.tp2.rr.toFixed(1)+'R</td></tr></table>'+
+      '<div class="nt">الوقف '+(P.sl_basis==='هيكلي'?'خلف نقطة إبطال هيكلية':'مبني على ATR')+'.</div>'+
+      (P.notes||[]).map(function(t){return '<div class="nt">'+t+'</div>'}).join('')+'</div>'+
+      '<div><h5>حجم الصفقة</h5>رأس المال <input id="pBal" value="'+acc.bal+'" inputmode="decimal"> المخاطرة % <input id="pRisk" value="'+acc.risk+'" inputmode="decimal" style="width:52px"><div id="pOut" class="n"></div>'+
+      '<h5 style="margin-top:8px">الخروج</h5><div class="nt">تُلغى الخطة عند ضرب الوقف أو إغلاق شمعة خلفه. عند بلوغ الهدف 1 اقفل جزءاً وانقل الوقف إلى سعر الدخول.</div></div>'+
+      whyBlock()+zonesBlock()+tinyBlock();
   }
-  var qc=P.quality==='جيدة'?'#38d9a9':P.quality==='ضعيفة'?'#ff6f59':'#d4b36a';
-  h+='<table class="n"><tr><td>الدخول الآن</td><td>'+fmtP(P.entry)+'</td></tr>'+
-    (P.limit?'<tr><td>دخول عند التراجع <bdi>('+P.limit.kind+')</bdi></td><td>'+fmtP(P.limit.entry)+'</td></tr>':'')+
-    '<tr><td style="color:#ff6f59">وقف الخسارة</td><td style="color:#ff6f59">'+fmtP(P.sl)+' (−'+P.risk_pct.toFixed(2)+'%)</td></tr>'+
-    '<tr><td style="color:#38d9a9">الهدف 1 <bdi>('+P.tp1.basis+')</bdi></td><td style="color:#38d9a9">'+fmtP(P.tp1.price)+' ('+P.tp1.rr.toFixed(1)+'R)</td></tr>'+
-    '<tr><td style="color:#38d9a9">الهدف 2 <bdi>('+P.tp2.basis+')</bdi></td><td style="color:#38d9a9">'+fmtP(P.tp2.price)+' ('+P.tp2.rr.toFixed(1)+'R)</td></tr></table>'+
-    '<div>جودة الخطة: <span class="q" style="color:'+qc+';border-color:'+qc+'">'+P.quality+'</span> <span style="color:var(--mute)">وقف '+(P.sl_basis==='هيكلي'?'خلف نقطة إبطال هيكلية':'مبني على ATR')+'</span></div>';
-  (P.notes||[]).forEach(function(t){h+='<div class="nt">'+t+'</div>'});
-  var acc=lsGet('plan_acc',{bal:1000,risk:1});
-  h+='<details class="dt"><summary>الحجم والخروج</summary><div class="sz">رأس المال <input id="pBal" value="'+acc.bal+'" inputmode="decimal"> المخاطرة % <input id="pRisk" value="'+acc.risk+'" inputmode="decimal" style="width:44px"><div id="pOut" class="n"></div></div>';
-  h+='<div class="nt">الخروج: عند ضرب الوقف أو إغلاق شمعة خلفه تُلغى الخطة. عند بلوغ الهدف 1 اقفل جزءاً وانقل الوقف لسعر الدخول.</div></details>';
-  h+='<div class="tiny">خطة آلية من الهيكل وATR، وليست نصيحة مالية ولا تضمن نتيجة.</div></div>';
-  el.innerHTML=h;wirePlan();calcSize();
+  bar.innerHTML=h;box.innerHTML=det;box.className=st.planOpen?'open':'';
+  var mb=$('planMore');if(mb)mb.onclick=function(){st.planOpen=!st.planOpen;paintPlan();dirty=true};
+  ['pBal','pRisk'].forEach(function(i){var e=$(i);if(e)e.oninput=calcSize});calcSize();
+}
+function whyBlock(){return st.why.length?'<div><h5>لماذا هذه الإشارة</h5>'+st.why.map(function(t){return '<div class="nt">'+t+'</div>'}).join('')+'</div>':''}
+function tinyBlock(){return '<div class="tiny">خطة آلية من الهيكل وATR، وليست نصيحة مالية ولا تضمن نتيجة.</div>'}
+function zonesBlock(){
+  var d=st.data,z=(d&&d.zones)||[];if(!z.length)return '';var px=lastClose();
+  return '<div><h5>مناطق قريبة</h5><div class="zl n">'+z.map(function(q){var mid=(q.low+q.high)/2,p=(mid-px)/px*100,up=q.dir>0;
+    return '<span class="'+(up?'u':'d')+'">'+(q.kind==='ob'?'OB':'FVG')+(up?' ↑ ':' ↓ ')+fmtP(q.low)+'–'+fmtP(q.high)+' ('+(p>=0?'+':'')+p.toFixed(2)+'%)</span>'}).join('')+'</div></div>';
 }
 function calcSize(){
   var P=st.data&&st.data.plan;if(!P||!P.side||!$('pBal'))return;
@@ -2342,19 +2388,7 @@ function calcSize(){
   $('pOut').innerHTML='أقصى خسارة <b>$'+cash.toFixed(2)+'</b> ← الكمية <b>'+(units>=100?units.toFixed(0):units.toPrecision(3))+'</b>'+(fx?' (≈ '+(units/100000).toFixed(2)+' لوت)':'')+' · قيمة الصفقة ≈ $'+(units*P.entry).toFixed(0)+
     '<br>ربح الهدف 1 ≈ $'+(cash*P.tp1.rr).toFixed(2)+' · الهدف 2 ≈ $'+(cash*P.tp2.rr).toFixed(2);
 }
-function wirePlan(){
-  var h=$('phd');if(h)h.onclick=function(){$('plan').classList.toggle('col');paintPlan()};
-  ['pBal','pRisk'].forEach(function(i){var e=$(i);if(e)e.oninput=calcSize});
-}
-function paintZones(){
-  var d=st.data,el=$('zones');if(!d){el.textContent='';return}
-  var px=d.candles[d.candles.length-1].close,h='';
-  (d.zones||[]).forEach(function(z){
-    var mid=(z.low+z.high)/2,pct=(mid-px)/px*100,up=z.dir>0;
-    h+='<span class="z n '+(up?'u':'d')+'">'+(z.kind==='ob'?'OB':'FVG')+(up?' ↑ ':' ↓ ')+fmtP(z.low)+'–'+fmtP(z.high)+' ('+(pct>=0?'+':'')+pct.toFixed(2)+'%)</span>';
-  });
-  el.innerHTML=h||'لا توجد مناطق OB أو FVG غير مستهلكة قريبة من السعر على هذا الفريم.';
-}
+
 // ===== طبقة الرسم =====
 var cv=$('ov'),ctx=cv.getContext('2d'),dirty=true,lastSig='';
 function sizeCanvas(){var b=$('mainBox'),r=window.devicePixelRatio||1,w=b.clientWidth,h=b.clientHeight;
@@ -2368,28 +2402,28 @@ function draw(){
   var s=sizeCanvas(),w=s.w,h=s.h;ctx.clearRect(0,0,w,h);var d=st.data;if(!d)return;
   var right=w-chart.priceScale('right').width();
   ctx.save();ctx.beginPath();ctx.rect(0,0,right,h);ctx.clip();
-  if(st.ind.smc)(d.zones||[]).forEach(function(z){
+  if(st.ind.smc)visZones().forEach(function(z){
     var r=zoneRect(z,right);if(!r)return;var up=z.dir>0,ob=z.kind==='ob';
-    ctx.fillStyle=ob?(up?'rgba(56,217,169,.2)':'rgba(255,111,89,.2)'):(up?'rgba(127,180,201,.14)':'rgba(212,179,106,.14)');
+    ctx.fillStyle=ob?(up?'rgba(56,217,169,.14)':'rgba(255,111,89,.14)'):(up?'rgba(127,180,201,.10)':'rgba(212,179,106,.10)');
     ctx.fillRect(r.x,r.y,r.w,r.h);
-    ctx.strokeStyle=ob?(up?'rgba(56,217,169,.8)':'rgba(255,111,89,.8)'):'rgba(127,146,155,.5)';ctx.lineWidth=1;ctx.strokeRect(r.x+.5,r.y+.5,r.w-1,r.h-1);
-    ctx.fillStyle='rgba(234,228,214,.85)';ctx.font='11px sans-serif';ctx.fillText((ob?'OB ':'FVG ')+(up?'↑':'↓'),r.x+4,r.y+12)});
+    ctx.strokeStyle=ob?(up?'rgba(56,217,169,.6)':'rgba(255,111,89,.6)'):'rgba(138,155,163,.4)';ctx.lineWidth=1;ctx.strokeRect(r.x+.5,r.y+.5,r.w-1,r.h-1);
+    ctx.fillStyle='rgba(234,228,214,.8)';ctx.font='11px sans-serif';ctx.fillText((ob?'OB ':'FVG ')+(up?'↑':'↓'),r.x+4,r.y+12)});
   if(st.ind.news)(d.events||[]).forEach(function(e){
     var x=X(e.time);if(x==null||x<0||x>right)return;
-    ctx.strokeStyle='rgba(212,179,106,.7)';ctx.setLineDash([4,4]);ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x+.5,0);ctx.lineTo(x+.5,h);ctx.stroke();ctx.setLineDash([]);
-    ctx.save();ctx.translate(x-3,6);ctx.rotate(Math.PI/2);ctx.fillStyle='rgba(212,179,106,.95)';ctx.font='11px sans-serif';ctx.fillText('USD '+e.title,0,0);ctx.restore()});
+    ctx.strokeStyle='rgba(212,179,106,.5)';ctx.setLineDash([3,5]);ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x+.5,0);ctx.lineTo(x+.5,h);ctx.stroke();ctx.setLineDash([]);
+    if(st.mode==='full'){ctx.save();ctx.translate(x-3,6);ctx.rotate(Math.PI/2);ctx.fillStyle='rgba(212,179,106,.9)';ctx.font='11px sans-serif';ctx.fillText('USD '+e.title,0,0);ctx.restore()}});
   var P=d.plan;
   if(st.ind.plan&&P&&P.side){
     var last=d.candles[d.candles.length-1],x0=X(last.time);if(x0==null)x0=right-60;x0=Math.min(Math.max(0,x0),right-20);
     var yE=Y(P.entry),yS=Y(P.sl),y2=Y(P.tp2.price),y1=Y(P.tp1.price);
     if(yE!=null&&yS!=null&&y2!=null){
-      ctx.fillStyle='rgba(56,217,169,.10)';ctx.fillRect(x0,Math.min(yE,y2),right-x0,Math.abs(y2-yE));
-      ctx.fillStyle='rgba(255,111,89,.12)';ctx.fillRect(x0,Math.min(yE,yS),right-x0,Math.abs(yS-yE));
+      ctx.fillStyle='rgba(56,217,169,.09)';ctx.fillRect(x0,Math.min(yE,y2),right-x0,Math.abs(y2-yE));
+      ctx.fillStyle='rgba(255,111,89,.11)';ctx.fillRect(x0,Math.min(yE,yS),right-x0,Math.abs(yS-yE));
       ctx.lineWidth=1;ctx.setLineDash([]);
       [[yE,'#eae4d6'],[yS,'#ff6f59'],[y2,'#38d9a9']].forEach(function(l){ctx.strokeStyle=l[1];ctx.beginPath();ctx.moveTo(x0,l[0]+.5);ctx.lineTo(right,l[0]+.5);ctx.stroke()});
       if(y1!=null){ctx.strokeStyle='#38d9a9';ctx.setLineDash([5,4]);ctx.beginPath();ctx.moveTo(x0,y1+.5);ctx.lineTo(right,y1+.5);ctx.stroke();ctx.setLineDash([])}
       ctx.fillStyle='rgba(234,228,214,.9)';ctx.font='11px sans-serif';
-      ctx.fillText('R:R '+P.tp2.rr.toFixed(1)+' · '+(P.side>0?'شراء':'بيع'),x0+6,Math.min(yE,y2)+13);
+      ctx.fillText('R:R '+P.tp2.rr.toFixed(1),Math.max(x0+6,4),Math.min(yE,y2)+13);
     }
   }
   st.drawings.forEach(function(g){drawShape(g,right,false)});
@@ -2422,8 +2456,8 @@ chart.subscribeClick(function(p){
   var t=p.time!=null?p.time-OFF:null;
   if(st.tool==='hline'){st.drawings.push({type:'hline',p1:{price:price}});saveDrawings();dirty=true;return}
   if(t==null)return;var pt={time:t,price:price};
-  if(!st.pending){st.pending={type:st.tool,p1:pt};st.hover=pt;setHint('انقر على النقطة الثانية…')}
-  else{st.drawings.push({type:st.pending.type,p1:st.pending.p1,p2:pt});st.pending=null;st.hover=null;saveDrawings();setHint('')}
+  if(!st.pending){st.pending={type:st.tool,p1:pt};st.hover=pt;toast('انقر على النقطة الثانية')}
+  else{st.drawings.push({type:st.pending.type,p1:st.pending.p1,p2:pt});st.pending=null;st.hover=null;saveDrawings();toast('')}
   dirty=true;
 });
 chart.subscribeCrosshairMove(function(p){
@@ -2478,16 +2512,19 @@ $('sideBtn').onclick=function(){document.body.classList.toggle('open')};
 
 // ===== الواجهة =====
 var tfBox=$('tfs');
-TFS.forEach(function(t){var b=document.createElement('button');b.textContent=t;b.dataset.tf=t;b.onclick=function(){st.tf=t;load(true);loadList()};tfBox.appendChild(b);tfBox.appendChild(document.createTextNode(' '))});
+TFS.forEach(function(t){var b=document.createElement('button');b.textContent=t;b.dataset.tf=t;b.onclick=function(){st.tf=t;load(true);loadList()};tfBox.appendChild(b)});
 function markTf(){tfBox.querySelectorAll('button').forEach(function(b){b.classList.toggle('on',b.dataset.tf===st.tf)})}
-document.querySelectorAll('[data-ind]').forEach(function(b){b.onclick=function(){var k=b.dataset.ind;st.ind[k]=!st.ind[k];lsSet('chart_ind',st.ind);render(false);dirty=true}});
+$('layBtn').onclick=function(e){$('layers').classList.toggle('show');e.stopPropagation()};
+document.addEventListener('click',function(e){var l=$('layers');if(l.classList.contains('show')&&!l.contains(e.target))l.classList.remove('show')});
+document.querySelectorAll('[data-ind]').forEach(function(b){b.onclick=function(){var k=b.dataset.ind;st.ind[k]=!st.ind[k];lsSet('chart_ind2',st.ind);render(false)}});
+document.querySelectorAll('[data-mode]').forEach(function(b){b.onclick=function(){st.mode=b.dataset.mode;lsSet('chart_mode',st.mode);render(false)}});
 document.querySelectorAll('[data-tool]').forEach(function(b){b.onclick=function(){
   st.tool=b.dataset.tool;st.pending=null;st.hover=null;
   document.querySelectorAll('[data-tool]').forEach(function(x){x.classList.toggle('on',x===b)});
-  setHint(st.tool==='hline'?'انقر لوضع خط أفقي':st.tool==='cursor'?'':'انقر على النقطة الأولى…');dirty=true}});
+  toast(st.tool==='hline'?'انقر لوضع خط أفقي':st.tool==='cursor'?'':'انقر على النقطة الأولى');dirty=true}});
 $('fit').onclick=function(){
   chart.priceScale('right').applyOptions({autoScale:true});
-  var n=st.data?st.data.candles.length:0;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(0,n-110),to:n+6});dirty=true};
+  var n=st.data?st.data.candles.length:0;if(n)chart.timeScale().setVisibleLogicalRange({from:Math.max(0,n-100),to:n+8});dirty=true};
 $('undo').onclick=function(){st.drawings.pop();saveDrawings();dirty=true};
 $('clear').onclick=function(){if(st.drawings.length&&confirm('مسح كل الرسومات على هذا الرمز؟')){st.drawings=[];saveDrawings();dirty=true}};
 
@@ -2522,7 +2559,7 @@ function applyTick(j){
   else if(j.price){last.close=j.price;last.high=Math.max(last.high,j.price);last.low=Math.min(last.low,j.price);c=last}
   if(!c)return;
   candle.update({time:tz(c.time),open:c.open,high:c.high,low:c.low,close:c.close});
-  vol.update({time:tz(c.time),value:c.volume||0,color:c.close>=c.open?'rgba(56,217,169,.35)':'rgba(255,111,89,.35)'});
+  vol.update({time:tz(c.time),value:c.volume||0,color:c.close>=c.open?'rgba(56,217,169,.3)':'rgba(255,111,89,.3)'});
   headPrice(c);
   if(st.q&&st.q[st.sym]){st.q[st.sym].price=c.close;paintList()}
   dirty=true;
