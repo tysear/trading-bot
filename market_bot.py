@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v5.5 (web)
+Quant Trading Bot v5.6 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -2160,6 +2160,8 @@ CHART_HTML = r"""<!DOCTYPE html>
   <div id="layers">
     <h4>مستوى التفاصيل</h4>
     <div class="grp"><span class="seg"><button data-mode="clean">نظيف</button><button data-mode="full">تفصيلي</button></span></div>
+    <h4>المقياس</h4>
+    <div class="grp"><span class="seg"><button data-scale="normal">عادي</button><button data-scale="log">لوغاريتمي</button></span></div>
     <h4>الطبقات</h4>
     <div class="grp"><button class="btn" data-ind="plan">الخطة</button><button class="btn" data-ind="smc">SMC</button><button class="btn" data-ind="news">الأخبار</button>
       <button class="btn" data-ind="ema">EMA</button><button class="btn" data-ind="bb">BB</button><button class="btn" data-ind="vol">الحجم</button><button class="btn" data-ind="sub">RSI/MACD</button></div>
@@ -2203,7 +2205,8 @@ var LV={'بيع قوي':0,'بيع حذر':1,'انتظار':2,'شراء حذر':3
 var LABEL=['بيع قوي','بيع حذر','محايد','شراء حذر','شراء قوي'];
 var COL=['#ff6f59','#ff6f59','#d4b36a','#38d9a9','#38d9a9'];
 var OPA=[1,.55,1,.55,1];
-var st={sym:(qs.get('symbol')||'XRP-USD').toUpperCase(),tf:qs.get('tf')||'1h',tool:'cursor',pending:null,hover:null,data:null,
+var lastSel=(function(){try{return JSON.parse(localStorage.getItem('chart_last'))||{}}catch(e){return {}}})();
+var st={sym:(qs.get('symbol')||lastSel.sym||'XRP-USD').toUpperCase(),tf:qs.get('tf')||lastSel.tf||'1h',tool:'cursor',pending:null,hover:null,data:null,
         ind:{ema:true,bb:false,vol:true,smc:true,news:true,sub:false,plan:true},mode:'clean',planOpen:false,
         drawings:[],list:[],sig:{},busy:false,why:[]};
 if(TFS.indexOf(st.tf)<0)st.tf='1h';
@@ -2246,10 +2249,18 @@ var common={layout:{background:{color:'#0b1317'},textColor:'#8a9ba3',fontFamily:
 var chart=LC.createChart($('main'),Object.assign({autoSize:true},common));
 var rsiC=LC.createChart($('rsiBox'),Object.assign({autoSize:true},common));
 var macdC=LC.createChart($('macdBox'),Object.assign({autoSize:true},common));
-var candle=chart.addCandlestickSeries({upColor:'#38d9a9',downColor:'#ff6f59',borderVisible:false,wickUpColor:'#38d9a9',wickDownColor:'#ff6f59'});
+var candle=chart.addCandlestickSeries({autoscaleInfoProvider:function(orig){
+  var r=orig();if(!r||!r.priceRange)return r;
+  var P=st.data&&st.data.plan;
+  if(st.ind.plan&&P&&P.side){
+    var lv=[P.entry,P.sl,P.tp1.price,P.tp2.price],lo=r.priceRange.minValue,hi=r.priceRange.maxValue;
+    lv.forEach(function(v){if(v<lo)lo=v;if(v>hi)hi=v});
+    r.priceRange={minValue:lo,maxValue:hi};
+  }
+  return r},upColor:'#38d9a9',downColor:'#ff6f59',borderVisible:false,wickUpColor:'#38d9a9',wickDownColor:'#ff6f59'});
 var vol=chart.addHistogramSeries({priceFormat:{type:'volume'},priceScaleId:'vol',lastValueVisible:false,priceLineVisible:false});
 chart.priceScale('vol').applyOptions({scaleMargins:{top:.85,bottom:0}});
-var ln=function(col,w,dash){return chart.addLineSeries({color:col,lineWidth:w||1,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false,lineStyle:dash||0})};
+var ln=function(col,w,dash){return chart.addLineSeries({autoscaleInfoProvider:function(){return null},color:col,lineWidth:w||1,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false,lineStyle:dash||0})};
 var ema20=ln('#d4b36a',1),ema50=ln('#7fb4c9',1),ema200=ln('#b69ad6',2);
 var bbU=ln('rgba(138,155,163,.8)',1,2),bbM=ln('rgba(138,155,163,.5)',1,1),bbL=ln('rgba(138,155,163,.8)',1,2);
 var rsiS=rsiC.addLineSeries({color:'#d4b36a',lineWidth:1,priceLineVisible:false});
@@ -2263,6 +2274,10 @@ function link(src,others){src.timeScale().subscribeVisibleLogicalRangeChange(fun
   if(syncing||!r)return;syncing=true;others.forEach(function(o){try{o.timeScale().setVisibleLogicalRange(r)}catch(e){}});syncing=false})}
 link(chart,[rsiC,macdC]);link(rsiC,[chart,macdC]);link(macdC,[chart,rsiC]);
 var priceLines=[];
+st.log=lsGet('chart_log',false)===true;
+function applyScale(){chart.priceScale('right').applyOptions({mode:st.log?LC.PriceScaleMode.Logarithmic:LC.PriceScaleMode.Normal,autoScale:true});
+  document.querySelectorAll('[data-scale]').forEach(function(b){b.classList.toggle('on',(b.dataset.scale==='log')===st.log)})}
+
 function tv(arr){return (arr||[]).map(function(p){return {time:tz(p.time),value:p.value}})}
 function setPrecision(c){var last=c.length?c[c.length-1].close:1,a=Math.abs(last),d=a>=1000?2:a>=10?3:a>=1?4:6;
   candle.applyOptions({priceFormat:{type:'price',precision:d,minMove:Math.pow(10,-d)}})}
@@ -2517,6 +2532,7 @@ function markTf(){tfBox.querySelectorAll('button').forEach(function(b){b.classLi
 $('layBtn').onclick=function(e){$('layers').classList.toggle('show');e.stopPropagation()};
 document.addEventListener('click',function(e){var l=$('layers');if(l.classList.contains('show')&&!l.contains(e.target))l.classList.remove('show')});
 document.querySelectorAll('[data-ind]').forEach(function(b){b.onclick=function(){var k=b.dataset.ind;st.ind[k]=!st.ind[k];lsSet('chart_ind2',st.ind);render(false)}});
+document.querySelectorAll('[data-scale]').forEach(function(b){b.onclick=function(){st.log=b.dataset.scale==='log';lsSet('chart_log',st.log);applyScale();dirty=true}});
 document.querySelectorAll('[data-mode]').forEach(function(b){b.onclick=function(){st.mode=b.dataset.mode;lsSet('chart_mode',st.mode);render(false)}});
 document.querySelectorAll('[data-tool]').forEach(function(b){b.onclick=function(){
   st.tool=b.dataset.tool;st.pending=null;st.hover=null;
@@ -2541,6 +2557,7 @@ function load(first){
     st.data=x.j;
     if(oldL){var nc=x.j.candles,nl=nc[nc.length-1];if(nl.time===oldL.time){nl.close=oldL.close;nl.high=Math.max(nl.high,oldL.high);nl.low=Math.min(nl.low,oldL.low)}}
     showMsg('');render(first);
+    lsSet('chart_last',{sym:st.sym,tf:st.tf});
     var u=new URL(location.href);u.searchParams.set('symbol',st.sym);u.searchParams.set('tf',st.tf);try{history.replaceState(null,'',u)}catch(e){}
   }).catch(function(){showMsg('خطأ في الاتصال بالخادم')}).then(function(){st.busy=false});
 }
@@ -2571,7 +2588,7 @@ setInterval(function(){
    .then(function(j){if(j&&sym===st.sym&&tf===st.tf)applyTick(j)}).catch(function(){}).then(function(){liveBusy=false});
 },3000);
 
-$('title').textContent=st.sym;loadDrawings();applyVis();paintList();load(true);loadList();
+$('title').textContent=st.sym;applyScale();loadDrawings();applyVis();paintList();load(true);loadList();
 })();
 </script></body></html>
 """
