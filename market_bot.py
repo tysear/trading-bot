@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v5.6 (web)
+Quant Trading Bot v5.7 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -1243,6 +1243,8 @@ def init_db():
             "interval TEXT NOT NULL, kind TEXT NOT NULL, direction INTEGER NOT NULL DEFAULT 0, "
             "action TEXT, price REAL, text TEXT NOT NULL)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_key ON alerts(symbol, interval, kind)")
+        conn.execute("CREATE TABLE IF NOT EXISTS deriv_hist (ts REAL NOT NULL, symbol TEXT NOT NULL, funding REAL, oi REAL)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_deriv_sym_ts ON deriv_hist(symbol, ts)")
         conn.commit()
 
 
@@ -1567,7 +1569,7 @@ def econ_title_ar(title):
 def _parse_cal_item(it):
     if not isinstance(it, dict):
         return None
-    if str(it.get("country", "")).upper() not in CAL_CURRENCIES:
+    if str(it.get("country", "")).upper() not in (CAL_CURRENCIES | CAL_FX):
         return None
     if str(it.get("impact", "")).strip().lower() not in CAL_IMPACTS:
         return None
@@ -1582,7 +1584,7 @@ def _parse_cal_item(it):
         return None
     clean_val = lambda k: str(it.get(k) or "").strip()[:20]
     return {"ts": dt.timestamp(), "country": str(it.get("country", "")).upper(), "title": title,
-            "title_ar": econ_title_ar(title), "forecast": clean_val("forecast"),
+            "title_ar": econ_title_for(title, str(it.get("country", "")).upper()), "forecast": clean_val("forecast"),
             "previous": clean_val("previous"), "actual": clean_val("actual")}
 
 
@@ -1663,7 +1665,7 @@ def calendar_tick():
     refresh_calendar()
     now = time.time()
     with _cal_lock:
-        events = list(_cal["events"])
+        events = [e for e in _cal["events"] if e["country"] in CAL_CURRENCIES]
     groups = {}
     for e in events:
         if -5400 <= e["ts"] - now <= CAL_LEAD_MIN * 60:
@@ -1699,7 +1701,7 @@ def calendar_loop():
 def upcoming_events(hours=24, limit=6):
     now = time.time()
     with _cal_lock:
-        evs = [e for e in _cal["events"] if -3600 <= e["ts"] - now <= hours * 3600]
+        evs = [e for e in _cal["events"] if e["country"] in CAL_CURRENCIES and -3600 <= e["ts"] - now <= hours * 3600]
     return evs[:limit]
 
 
@@ -1877,7 +1879,178 @@ def quick_signal(df, interval):
         return None
 
 
-def build_plan(action, ind, smc, h, l, note=None):
+# ==========================================
+# المشتقات الرياضية للسعر + الفوركس + تاريخ التمويل والعقود المفتوحة (للكريبتو)
+# ==========================================
+_deriv_extra, _deriv_last = set(), {}
+_deriv_lock = threading.Lock()
+
+
+def asset_class(symbol):
+    if is_crypto(symbol):
+        return "crypto"
+    if symbol.endswith("=X") and len(symbol) == 8 and symbol[:6].isalpha():
+        return "forex"
+    return "other"
+
+
+def pip_size(symbol):
+    return 0.01 if "JPY" in symbol[:6] else 0.0001
+
+
+def deriv_analysis(df, times):
+    """مشتقة أولى (سرعة التغير %/شمعة) وثانية (التسارع) لسعر منعَّم، مع نقاط الانعطاف والقيم العظمى والصغرى."""
+    close = df["close"].astype(float)
+    n = len(close)
+    s = close.ewm(span=5, adjust=False).mean()
+    d1 = (s.diff() / s * 100).ewm(span=3, adjust=False).mean()
+    d2 = d1.diff().ewm(span=3, adjust=False).mean()
+    v1, v2 = d1.values, d2.values
+    hv, lv = df["high"].values.astype(float), df["low"].values.astype(float)
+    warm = 8
+    out = {"d1": [], "d2": [], "extrema": []}
+    for i in range(warm, n):
+        if np.isfinite(v1[i]) and np.isfinite(v2[i]):
+            out["d1"].append({"time": times[i], "value": round(float(v1[i]), 6)})
+            out["d2"].append({"time": times[i], "value": round(float(v2[i]), 6)})
+    last_at = {"max": -99, "min": -99}
+    for i in range(warm + 1, n):
+        kind = "max" if v1[i - 1] > 0 >= v1[i] else "min" if v1[i - 1] < 0 <= v1[i] else None
+        if not kind or i - last_at[kind] < 4:
+            continue
+        lo = max(0, i - 4)
+        j = lo + int(np.argmax(hv[lo:i + 1])) if kind == "max" else lo + int(np.argmin(lv[lo:i + 1]))
+        last_at[kind] = i
+        out["extrema"].append({"time": times[j], "price": float(hv[j] if kind == "max" else lv[j]),
+                               "kind": kind, "bars_ago": n - 1 - j})
+    out["extrema"] = out["extrema"][-8:]
+    w = v1[-100:][np.isfinite(v1[-100:])]
+    w2 = v2[-100:][np.isfinite(v2[-100:])]
+    if len(w) < 20:
+        return out
+    cur1, cur2 = float(v1[-1]), float(v2[-1])
+    sd = float(np.std(w))
+    eps = 0.15 * sd
+    if abs(cur1) < eps:
+        state = "flat"
+    elif cur1 > 0:
+        state = "up_acc" if cur2 > 0 else "up_dec"
+    else:
+        state = "dn_acc" if cur2 < 0 else "dn_dec"
+    labels = {"up_acc": "صعود متسارع", "up_dec": "صعود يتباطأ", "dn_acc": "هبوط متسارع",
+              "dn_dec": "هبوط يتباطأ", "flat": "تذبذب بلا اتجاه واضح"}
+    notes = {"up_acc": "السعر يصعد بسرعة متزايدة.",
+             "up_dec": "الاتجاه صاعد لكن الزخم يضعف؛ قد يسبق تباطؤاً أو انعطافاً، وليس تأكيداً له.",
+             "dn_acc": "السعر يهبط بسرعة متزايدة.",
+             "dn_dec": "الاتجاه هابط لكن الزخم يضعف؛ قد يسبق تباطؤاً أو انعطافاً، وليس تأكيداً له.",
+             "flat": "سرعة التغير قريبة من الصفر؛ لا اتجاه ثابت."}
+    k = int(np.nanargmax(v1[-100:])), int(np.nanargmin(v1[-100:]))
+    base = n - len(v1[-100:])
+    out["state"] = {"code": state, "label": labels[state], "note": notes[state],
+                    "d1": cur1, "d2": cur2,
+                    "d1_max": float(np.nanmax(v1[-100:])), "d1_max_time": times[base + k[0]],
+                    "d1_min": float(np.nanmin(v1[-100:])), "d1_min_time": times[base + k[1]],
+                    "d2_max": float(np.max(w2)) if len(w2) else None, "d2_min": float(np.min(w2)) if len(w2) else None,
+                    "d1_pctile": round(float((w < cur1).mean() * 100), 0),
+                    "bars_since_extremum": out["extrema"][-1]["bars_ago"] if out["extrema"] else None}
+    # الانحراف المعياري عن المتوسط (Z-score) على 50 شمعة
+    ma, sdv = close.rolling(50).mean(), close.rolling(50).std(ddof=0)
+    z = ((close - ma) / sdv).replace([np.inf, -np.inf], np.nan)
+    zz = z.values[-100:]
+    zz = zz[np.isfinite(zz)]
+    if len(zz) and np.isfinite(z.values[-1]):
+        cz = float(z.values[-1])
+        out["zscore"] = {"value": cz, "max": float(zz.max()), "min": float(zz.min()),
+                         "label": "تمدد مفرط فوق المتوسط" if cz >= 2 else "تمدد مفرط تحت المتوسط" if cz <= -2
+                         else "قريب من المتوسط" if abs(cz) < 1 else "انحراف معتدل عن المتوسط"}
+    return out
+
+
+def record_deriv(symbol):
+    d = get_derivatives(symbol)
+    if not d:
+        return
+    fr, oi = d.get("funding_rate_pct"), d.get("open_interest")
+    if fr is None and oi is None:
+        return
+    _ensure_db()
+    with _db_lock, closing(db_connect()) as conn:
+        conn.execute("INSERT INTO deriv_hist (ts, symbol, funding, oi) VALUES (?,?,?,?)", (time.time(), symbol, fr, oi))
+        conn.commit()
+    _deriv_last[symbol] = time.time()
+
+
+def deriv_loop():
+    time.sleep(75)
+    while True:
+        try:
+            syms = {s for s, _ in parse_watchlist() if is_crypto(s)}
+            with _deriv_lock:
+                syms |= set(_deriv_extra)
+            for s in list(syms)[:20]:
+                try:
+                    record_deriv(s)
+                except Exception:
+                    logger.exception("deriv record failed: %s", s)
+                time.sleep(1)
+            _ensure_db()
+            with _db_lock, closing(db_connect()) as conn:
+                conn.execute("DELETE FROM deriv_hist WHERE ts < ?", (time.time() - 30 * 86400,))
+                conn.commit()
+        except Exception:
+            logger.exception("deriv loop failed")
+        time.sleep(300)
+
+
+def deriv_history(symbol, days=7):
+    try:
+        _ensure_db()
+        with _db_lock, closing(db_connect()) as conn:
+            rows = conn.execute("SELECT ts, funding, oi FROM deriv_hist WHERE symbol=? AND ts>? ORDER BY ts",
+                                (symbol, time.time() - days * 86400)).fetchall()
+    except Exception:
+        logger.exception("deriv history failed")
+        return None
+
+    def stat(idx):
+        vals = [(r[0], r[idx]) for r in rows if r[idx] is not None]
+        if not vals:
+            return None
+        mx, mn = max(vals, key=lambda v: v[1]), min(vals, key=lambda v: v[1])
+        first = vals[0][1]
+        return {"now": vals[-1][1], "max": mx[1], "max_ts": mx[0], "min": mn[1], "min_ts": mn[0],
+                "change_pct": ((vals[-1][1] / first - 1) * 100) if first else None}
+
+    step = max(1, len(rows) // 120)
+    return {"n": len(rows), "since": rows[0][0] if rows else None, "days": days,
+            "funding": stat(1), "oi": stat(2),
+            "series": {"funding": [[r[0], r[1]] for r in rows[::step] if r[1] is not None],
+                       "oi": [[r[0], r[2]] for r in rows[::step] if r[2] is not None]}}
+
+
+CAL_FX = {"EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD"}
+ECON_GEN = [
+    (r"rate (decision|statement)|cash rate|refinancing rate|bank rate|policy rate|overnight rate|monetary policy", "قرار الفائدة"),
+    (r"press conference", "المؤتمر الصحفي"),
+    (r"minutes|summary of opinions", "محضر الاجتماع"),
+    (r"core cpi", "التضخم الأساسي (Core CPI)"), (r"\bcpi\b|inflation", "التضخم (CPI)"),
+    (r"gdp", "الناتج المحلي الإجمالي (GDP)"),
+    (r"unemployment rate", "معدل البطالة"), (r"employment change|employment", "بيانات التوظيف"),
+    (r"retail sales", "مبيعات التجزئة"), (r"pmi", "مؤشر مديري المشتريات (PMI)"),
+    (r"trade balance", "الميزان التجاري"), (r"speaks|speech|governor|president", "كلمة محافظ البنك المركزي"),
+]
+
+
+def econ_title_for(title, country):
+    if country == "USD":
+        return econ_title_ar(title)
+    for pat, ar in ECON_GEN:
+        if re.search(pat, title, re.I):
+            return ar
+    return title
+
+
+def build_plan(action, ind, smc, h, l, note=None, dstate=None):
     """خطة صفقة آلية: دخول، وقف خسارة خلف نقطة إبطال هيكلية، أهداف عند السيولة/المناطق، وحجم المخاطرة R.
     قواعد حسابية على الهيكل وATR، وليست ضماناً لنتيجة."""
     price, atr = float(ind["price"]), float(ind["atr"] or 0)
@@ -1954,6 +2127,16 @@ def build_plan(action, ind, smc, h, l, note=None):
         quality = "متوسطة"
     else:
         quality = "ضعيفة"
+    if dstate:
+        code, lab = dstate.get("code"), dstate.get("label")
+        order = ["ضعيفة", "متوسطة", "جيدة"]
+        if (d > 0 and code == "dn_acc") or (d < 0 and code == "up_acc"):
+            quality = order[max(0, order.index(quality) - 1)]
+            notes.append(f"الزخم يعاكس الصفقة ({lab}) فخُفضت الجودة.")
+        elif (d > 0 and code == "up_acc") or (d < 0 and code == "dn_acc"):
+            notes.append(f"الزخم يدعم الصفقة ({lab}).")
+        elif (d > 0 and code == "up_dec") or (d < 0 and code == "dn_dec"):
+            notes.append(f"الزخم يتباطأ ({lab})؛ راقب الانعكاس.")
     return {"side": d, "action": action, "entry": price, "sl": sl, "sl_basis": basis, "risk": risk,
             "risk_pct": risk / price * 100,
             "tp1": {"price": tp1[0], "rr": rr(tp1[0]), "basis": tp1[1]},
@@ -1986,12 +2169,13 @@ def chart_payload(symbol, interval):
         "rsi": _line_series(times, rsi_wilder(close)),
         "macd": _line_series(times, macd), "macd_signal": _line_series(times, signal),
         "macd_hist": _line_series(times, macd - signal),
-        "zones": [], "liquidity": [], "markers": [], "equilibrium": None, "events": [],
+        "zones": [], "liquidity": [], "markers": [], "equilibrium": None, "events": [], "atr": None,
         "signal": quick_signal(df, interval),
     }
     smc = None
     try:
         atr = float(atr_wilder(df["high"], df["low"], df["close"]).iloc[-1])
+        out["atr"] = atr
         smc = smc_analysis(df, atr)
         if smc:
             at = lambda k: times[max(0, n - 1 - int(k))]
@@ -2011,21 +2195,39 @@ def chart_payload(symbol, interval):
             out["markers"] = sorted(marks, key=lambda m: m["time"])
     except Exception:
         logger.exception("chart SMC overlay failed")
+    cls = asset_class(symbol)
+    out["asset_class"] = cls
+    out["pip"] = pip_size(symbol) if cls == "forex" else None
+    out["deriv"] = None
+    try:
+        out["deriv"] = deriv_analysis(df, times)
+    except Exception:
+        logger.exception("deriv analysis failed")
+    out["crypto"] = None
+    if cls == "crypto":
+        with _deriv_lock:
+            if len(_deriv_extra) < 15:
+                _deriv_extra.add(symbol)
+        if time.time() - _deriv_last.get(symbol, 0) > 240:
+            _deriv_last[symbol] = time.time()
+            threading.Thread(target=lambda: record_deriv(symbol), daemon=True).start()
+        out["crypto"] = deriv_history(symbol)
     out["plan"] = None
     try:
         ind = compute_indicators(df, interval)
         score, _ = quant_score(ind)
         ind["_score"] = score
         action, gnote = level_guard(score_to_action(score), ind)
-        out["plan"] = build_plan(action, ind, smc, h, l, gnote)
+        out["plan"] = build_plan(action, ind, smc, h, l, gnote, (out["deriv"] or {}).get("state"))
     except Exception:
         logger.exception("trade plan failed")
     if CALENDAR_ENABLED:
         with _cal_lock:
             src = list(_cal["events"])
-        out["events"] = [{"time": int(e["ts"]), "title": e["title_ar"], "forecast": e["forecast"],
+        want = {symbol[:3], symbol[3:6]} if cls == "forex" else {"USD"}
+        out["events"] = [{"time": int(e["ts"]), "title": e["title_ar"], "country": e["country"], "forecast": e["forecast"],
                           "previous": e["previous"], "actual": e["actual"]}
-                         for e in src if times[0] <= e["ts"] <= times[-1] + 7 * 86400][:30]
+                         for e in src if e["country"] in want and times[0] <= e["ts"] <= times[-1] + 7 * 86400][:30]
     return out
 
 
@@ -2089,13 +2291,16 @@ CHART_HTML = r"""<!DOCTYPE html>
   #legend{direction:ltr;font-size:12px;color:var(--mute);padding:5px 12px;min-height:26px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #legend b{color:var(--bone);font-weight:500}
   #mainBox{position:relative;flex:3;min-height:200px}
-  #main,#rsiBox,#macdBox{width:100%;height:100%}
+  #main,#rsiBox,#macdBox,#derBox{width:100%;height:100%}
   #ov{position:absolute;left:0;top:0;pointer-events:none}
-  #rsiWrap,#macdWrap{flex:.6;min-height:70px;position:relative;border-top:1px solid var(--hair);display:none}
+  #rsiWrap,#macdWrap,#derWrap{flex:.6;min-height:70px;position:relative;border-top:1px solid var(--hair);display:none}
   .tag{position:absolute;left:8px;top:3px;font-size:11px;color:var(--mute);z-index:3;pointer-events:none}
   #msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;color:var(--mute);z-index:5;direction:rtl;background:rgba(11,19,23,.9);line-height:1.9}
   #toast{position:absolute;top:8px;left:50%;transform:translateX(-50%);background:var(--raise);border:1px solid var(--hair);border-radius:6px;padding:5px 12px;font-size:12px;z-index:6;display:none;direction:rtl}
 
+  #xbar{display:none;gap:6px 8px;padding:6px 14px;font-size:12px;overflow-x:auto;white-space:nowrap;border-bottom:1px solid var(--hair);align-items:center}
+  .chip{display:inline-block;padding:1px 9px;border:1px solid var(--hair);border-radius:4px;color:var(--mute);flex:none}
+  .spk{width:100%;max-width:240px;height:38px;display:block;margin:4px 0}
   /* شريط الخطة المثبت أسفل الشارت */
   #planWrap{background:var(--panel);border-top:1px solid var(--hair)}
   #planbar{display:flex;align-items:center;gap:6px 16px;padding:8px 14px;font-size:13px;white-space:nowrap;overflow-x:auto}
@@ -2165,6 +2370,10 @@ CHART_HTML = r"""<!DOCTYPE html>
     <h4>الطبقات</h4>
     <div class="grp"><button class="btn" data-ind="plan">الخطة</button><button class="btn" data-ind="smc">SMC</button><button class="btn" data-ind="news">الأخبار</button>
       <button class="btn" data-ind="ema">EMA</button><button class="btn" data-ind="bb">BB</button><button class="btn" data-ind="vol">الحجم</button><button class="btn" data-ind="sub">RSI/MACD</button></div>
+    <div data-cls="fx"><h4>الرياضيات والجلسات (فوركس/معادن/أسهم)</h4>
+      <div class="grp"><button class="btn" data-ind="der">لوحة المشتقات</button><button class="btn" data-ind="sess">الجلسات</button></div></div>
+    <div data-cls="cx" style="display:none"><h4>الكريبتو</h4>
+      <div class="grp"><button class="btn" data-ind="fund">التمويل والعقود المفتوحة</button></div></div>
   </div>
   <div id="body">
     <div id="rail">
@@ -2182,9 +2391,10 @@ CHART_HTML = r"""<!DOCTYPE html>
       <div id="mainBox"><div id="main"></div><canvas id="ov"></canvas><div id="toast"></div><div id="msg">جارٍ التحميل…</div></div>
       <div id="rsiWrap"><div class="tag">RSI 14</div><div id="rsiBox"></div></div>
       <div id="macdWrap"><div class="tag">MACD 12/26/9</div><div id="macdBox"></div></div>
+      <div id="derWrap"><div class="tag">المشتقات: السرعة (أعمدة) · التسارع (خط)</div><div id="derBox"></div></div>
     </div>
   </div>
-  <div id="planWrap"><div id="planbar"></div><div id="plan"></div></div>
+  <div id="planWrap"><div id="xbar"></div><div id="planbar"></div><div id="plan"></div></div>
 </div>
 <aside id="side">
   <div id="sideHead"><input id="sym" placeholder="أضف رمزاً مثل SOL-USD" aria-label="رمز"><button id="go">إضافة</button><button id="edit">تحرير</button></div>
@@ -2207,7 +2417,7 @@ var COL=['#ff6f59','#ff6f59','#d4b36a','#38d9a9','#38d9a9'];
 var OPA=[1,.55,1,.55,1];
 var lastSel=(function(){try{return JSON.parse(localStorage.getItem('chart_last'))||{}}catch(e){return {}}})();
 var st={sym:(qs.get('symbol')||lastSel.sym||'XRP-USD').toUpperCase(),tf:qs.get('tf')||lastSel.tf||'1h',tool:'cursor',pending:null,hover:null,data:null,
-        ind:{ema:true,bb:false,vol:true,smc:true,news:true,sub:false,plan:true},mode:'clean',planOpen:false,
+        ind:{ema:true,bb:false,vol:true,smc:true,news:true,sub:false,plan:true,der:true,sess:true,fund:true},mode:'clean',planOpen:false,
         drawings:[],list:[],sig:{},busy:false,why:[]};
 if(TFS.indexOf(st.tf)<0)st.tf='1h';
 var OFF=-new Date().getTimezoneOffset()*60;
@@ -2249,6 +2459,7 @@ var common={layout:{background:{color:'#0b1317'},textColor:'#8a9ba3',fontFamily:
 var chart=LC.createChart($('main'),Object.assign({autoSize:true},common));
 var rsiC=LC.createChart($('rsiBox'),Object.assign({autoSize:true},common));
 var macdC=LC.createChart($('macdBox'),Object.assign({autoSize:true},common));
+var derC=LC.createChart($('derBox'),Object.assign({autoSize:true},common));
 var candle=chart.addCandlestickSeries({autoscaleInfoProvider:function(orig){
   var r=orig();if(!r||!r.priceRange)return r;
   var P=st.data&&st.data.plan;
@@ -2269,10 +2480,14 @@ rsiS.createPriceLine({price:30,color:'#38d9a9',lineWidth:1,lineStyle:2,axisLabel
 var mH=macdC.addHistogramSeries({priceLineVisible:false,lastValueVisible:false});
 var mL=macdC.addLineSeries({color:'#7fb4c9',lineWidth:1,priceLineVisible:false,lastValueVisible:false});
 var mS=macdC.addLineSeries({color:'#d4b36a',lineWidth:1,priceLineVisible:false,lastValueVisible:false});
+var derH=derC.addHistogramSeries({priceLineVisible:false,lastValueVisible:false});
+derH.createPriceLine({price:0,color:'rgba(138,155,163,.6)',lineWidth:1,lineStyle:2,axisLabelVisible:false});
+var derL=derC.addLineSeries({priceScaleId:'d2',color:'#d4b36a',lineWidth:1,priceLineVisible:false,lastValueVisible:false});
+derC.priceScale('d2').applyOptions({visible:false,scaleMargins:{top:.15,bottom:.15}});
 var syncing=false;
 function link(src,others){src.timeScale().subscribeVisibleLogicalRangeChange(function(r){
   if(syncing||!r)return;syncing=true;others.forEach(function(o){try{o.timeScale().setVisibleLogicalRange(r)}catch(e){}});syncing=false})}
-link(chart,[rsiC,macdC]);link(rsiC,[chart,macdC]);link(macdC,[chart,rsiC]);
+link(chart,[rsiC,macdC,derC]);link(rsiC,[chart,macdC,derC]);link(macdC,[chart,rsiC,derC]);link(derC,[chart,rsiC,macdC]);
 var priceLines=[];
 st.log=lsGet('chart_log',false)===true;
 function applyScale(){chart.priceScale('right').applyOptions({mode:st.log?LC.PriceScaleMode.Logarithmic:LC.PriceScaleMode.Normal,autoScale:true});
@@ -2320,17 +2535,25 @@ function render(first){
   rsiS.setData(tv(d.rsi));
   mH.setData((d.macd_hist||[]).map(function(p){return {time:tz(p.time),value:p.value,color:p.value>=0?'rgba(56,217,169,.6)':'rgba(255,111,89,.6)'}}));
   mL.setData(tv(d.macd));mS.setData(tv(d.macd_signal));
+  var cx=d.asset_class==='crypto',dv=d.deriv,dOn=!cx&&st.ind.der&&dv;
+  derH.setData(dOn?dv.d1.map(function(p){return {time:tz(p.time),value:p.value,color:p.value>=0?'rgba(56,217,169,.6)':'rgba(255,111,89,.6)'}}):[]);
+  derL.setData(dOn?tv(dv.d2):[]);
+  st.sessArr=(!cx&&st.ind.sess&&st.tf!=='1d')?SESS.map(function(){return []}):null;
   applyVis();
   priceLines.forEach(function(pl){try{candle.removePriceLine(pl)}catch(e){}});priceLines=[];
   var full=st.mode==='full';
+  var mk=[];
   if(st.ind.smc){
     visLiquidity().forEach(function(z){priceLines.push(candle.createPriceLine({price:z.level,color:z.level>lastClose()?'rgba(255,111,89,.55)':'rgba(56,217,169,.55)',lineWidth:1,lineStyle:2,
       axisLabelVisible:full,title:full?((z.level>lastClose()?'سيولة ↑':'سيولة ↓')+(z.equal?' =':'')):''}))});
     if(full&&d.equilibrium!=null)priceLines.push(candle.createPriceLine({price:d.equilibrium,color:'rgba(234,228,214,.6)',lineWidth:1,lineStyle:1,axisLabelVisible:true,title:'EQ'}));
-    candle.setMarkers(visMarkers().map(function(m){var bull=m.dir>0;
+    mk=visMarkers().map(function(m){var bull=m.dir>0;
       return {time:tz(m.time),position:bull?'belowBar':'aboveBar',color:m.kind==='SWP'?'#d4b36a':(bull?'#38d9a9':'#ff6f59'),
-        shape:m.kind==='SWP'?'square':(m.kind==='CHoCH'?'circle':(bull?'arrowUp':'arrowDown')),text:m.kind}}));
-  }else candle.setMarkers([]);
+        shape:m.kind==='SWP'?'square':(m.kind==='CHoCH'?'circle':(bull?'arrowUp':'arrowDown')),text:m.kind}});
+  }
+  if(dOn)(dv.extrema||[]).forEach(function(e){mk.push({time:tz(e.time),position:e.kind==='max'?'aboveBar':'belowBar',color:'#b69ad6',shape:'circle',text:''})});
+  mk.sort(function(a,b){return a.time-b.time});
+  candle.setMarkers(mk);
   var P=d.plan;
   if(st.ind.plan&&P&&P.side){
     var pl=function(price,col,title,s2){priceLines.push(candle.createPriceLine({price:price,color:col,lineWidth:1,lineStyle:s2,axisLabelVisible:true,title:title}))};
@@ -2341,12 +2564,15 @@ function render(first){
   else if(range){try{chart.timeScale().setVisibleLogicalRange(range)}catch(e){}}
   headPrice(d.candles[d.candles.length-1]);
   var s=d.signal;if(s){setGauge(s.action,s.score,s.reasons,s.note);st.sig[st.sym]=s.action;paintList()}
-  paintPlan();dirty=true;
+  paintX();paintPlan();dirty=true;
 }
 function applyVis(){
   var i=st.ind;[ema20,ema50,ema200].forEach(function(s){s.applyOptions({visible:i.ema})});
   [bbU,bbM,bbL].forEach(function(s){s.applyOptions({visible:i.bb})});vol.applyOptions({visible:i.vol});
+  var cl=st.data?st.data.asset_class:'other';
   $('rsiWrap').style.display=$('macdWrap').style.display=i.sub?'block':'none';
+  $('derWrap').style.display=(i.der&&cl!=='crypto')?'block':'none';
+  document.querySelectorAll('[data-cls]').forEach(function(e){e.style.display=(e.dataset.cls==='cx'?cl==='crypto':cl!=='crypto')?'block':'none'});
   document.querySelectorAll('[data-ind]').forEach(function(b){b.classList.toggle('on',!!st.ind[b.dataset.ind])});
   document.querySelectorAll('[data-mode]').forEach(function(b){b.classList.toggle('on',b.dataset.mode===st.mode)});
 }
@@ -2367,16 +2593,16 @@ function paintPlan(){
     var colp=P.side>0?'#38d9a9':'#ff6f59',qc=P.quality==='جيدة'?'#38d9a9':P.quality==='ضعيفة'?'#ff6f59':'#d4b36a';
     h='<span class="sd" style="color:'+colp+'">'+(P.side>0?'شراء':'بيع')+'</span>'+
       '<span><span class="k">دخول</span> <b class="n">'+fmtP(P.entry)+'</b></span>'+
-      '<span style="color:#ff6f59"><span class="k">وقف</span> <b class="n">'+fmtP(P.sl)+'</b> <span class="n">(−'+P.risk_pct.toFixed(2)+'%)</span></span>'+
-      '<span style="color:#38d9a9"><span class="k">هدف 1</span> <b class="n">'+fmtP(P.tp1.price)+'</b> <span class="n">'+P.tp1.rr.toFixed(1)+'R</span></span>'+
-      '<span style="color:#38d9a9"><span class="k">هدف 2</span> <b class="n">'+fmtP(P.tp2.price)+'</b> <span class="n">'+P.tp2.rr.toFixed(1)+'R</span></span>'+
+      '<span style="color:#ff6f59"><span class="k">وقف</span> <b class="n">'+fmtP(P.sl)+'</b> <span class="n">(−'+P.risk_pct.toFixed(2)+'%'+pipS(P.risk)+')</span></span>'+
+      '<span style="color:#38d9a9"><span class="k">هدف 1</span> <b class="n">'+fmtP(P.tp1.price)+'</b> <span class="n">'+P.tp1.rr.toFixed(1)+'R'+pipS(Math.abs(P.tp1.price-P.entry))+'</span></span>'+
+      '<span style="color:#38d9a9"><span class="k">هدف 2</span> <b class="n">'+fmtP(P.tp2.price)+'</b> <span class="n">'+P.tp2.rr.toFixed(1)+'R'+pipS(Math.abs(P.tp2.price-P.entry))+'</span></span>'+
       '<span class="q" style="color:'+qc+';border-color:'+qc+'">'+P.quality+'</span>'+more;
     var acc=lsGet('plan_acc',{bal:1000,risk:1});
     det='<div><h5>مستويات الصفقة</h5><table class="n"><tr><td>الدخول الآن</td><td>'+fmtP(P.entry)+'</td></tr>'+
       (P.limit?'<tr><td>دخول عند التراجع <bdi>('+P.limit.kind+')</bdi></td><td>'+fmtP(P.limit.entry)+'</td></tr>':'')+
-      '<tr><td>وقف الخسارة</td><td>'+fmtP(P.sl)+'</td></tr>'+
-      '<tr><td>الهدف 1 <bdi>('+P.tp1.basis+')</bdi></td><td>'+fmtP(P.tp1.price)+' · '+P.tp1.rr.toFixed(1)+'R</td></tr>'+
-      '<tr><td>الهدف 2 <bdi>('+P.tp2.basis+')</bdi></td><td>'+fmtP(P.tp2.price)+' · '+P.tp2.rr.toFixed(1)+'R</td></tr></table>'+
+      '<tr><td>وقف الخسارة</td><td>'+fmtP(P.sl)+pipS(P.risk)+'</td></tr>'+
+      '<tr><td>الهدف 1 <bdi>('+P.tp1.basis+')</bdi></td><td>'+fmtP(P.tp1.price)+' · '+P.tp1.rr.toFixed(1)+'R'+pipS(Math.abs(P.tp1.price-P.entry))+'</td></tr>'+
+      '<tr><td>الهدف 2 <bdi>('+P.tp2.basis+')</bdi></td><td>'+fmtP(P.tp2.price)+' · '+P.tp2.rr.toFixed(1)+'R'+pipS(Math.abs(P.tp2.price-P.entry))+'</td></tr></table>'+
       '<div class="nt">الوقف '+(P.sl_basis==='هيكلي'?'خلف نقطة إبطال هيكلية':'مبني على ATR')+'.</div>'+
       (P.notes||[]).map(function(t){return '<div class="nt">'+t+'</div>'}).join('')+'</div>'+
       '<div><h5>حجم الصفقة</h5>رأس المال <input id="pBal" value="'+acc.bal+'" inputmode="decimal"> المخاطرة % <input id="pRisk" value="'+acc.risk+'" inputmode="decimal" style="width:52px"><div id="pOut" class="n"></div>'+
@@ -2388,7 +2614,7 @@ function paintPlan(){
   ['pBal','pRisk'].forEach(function(i){var e=$(i);if(e)e.oninput=calcSize});calcSize();
 }
 function whyBlock(){return st.why.length?'<div><h5>لماذا هذه الإشارة</h5>'+st.why.map(function(t){return '<div class="nt">'+t+'</div>'}).join('')+'</div>':''}
-function tinyBlock(){return '<div class="tiny">خطة آلية من الهيكل وATR، وليست نصيحة مالية ولا تضمن نتيجة.</div>'}
+function tinyBlock(){return xBlock()+'<div class="tiny">خطة آلية من الهيكل وATR، وليست نصيحة مالية ولا تضمن نتيجة.</div>'}
 function zonesBlock(){
   var d=st.data,z=(d&&d.zones)||[];if(!z.length)return '';var px=lastClose();
   return '<div><h5>مناطق قريبة</h5><div class="zl n">'+z.map(function(q){var mid=(q.low+q.high)/2,p=(mid-px)/px*100,up=q.dir>0;
@@ -2402,6 +2628,103 @@ function calcSize(){
   var cash=bal*rk/100,units=cash/P.risk,fx=/=X$/.test(st.sym);
   $('pOut').innerHTML='أقصى خسارة <b>$'+cash.toFixed(2)+'</b> ← الكمية <b>'+(units>=100?units.toFixed(0):units.toPrecision(3))+'</b>'+(fx?' (≈ '+(units/100000).toFixed(2)+' لوت)':'')+' · قيمة الصفقة ≈ $'+(units*P.entry).toFixed(0)+
     '<br>ربح الهدف 1 ≈ $'+(cash*P.tp1.rr).toFixed(2)+' · الهدف 2 ≈ $'+(cash*P.tp2.rr).toFixed(2);
+}
+
+// ===== أدوات الفوركس/المشتقات/الكريبتو =====
+var STC={up_acc:'#38d9a9',up_dec:'#7fb4c9',dn_acc:'#ff6f59',dn_dec:'#d4b36a',flat:'#8a9ba3'};
+var SESS=[{n:'طوكيو',z:'Asia/Tokyo',a:9,b:18,c:'#7fb4c9'},{n:'لندن',z:'Europe/London',a:8,b:17,c:'#d4b36a'},{n:'نيويورك',z:'America/New_York',a:8,b:17,c:'#b69ad6'}];
+function sessOpen(s,ts){
+  try{
+    var f=s.f||(s.f=new Intl.DateTimeFormat('en-US',{timeZone:s.z,hour:'numeric',hourCycle:'h23',weekday:'short'}));
+    var h=0,w='';f.formatToParts(new Date(ts*1000)).forEach(function(p){if(p.type==='hour')h=+p.value;if(p.type==='weekday')w=p.value});
+    if(w==='Sat'||w==='Sun')return false;return h>=s.a&&h<s.b;
+  }catch(e){return false}
+}
+function sessAt(si,i){var a=st.sessArr[si];if(a[i]===undefined)a[i]=sessOpen(SESS[si],st.data.candles[i].time);return a[i]}
+function fmtT(ts){var t=new Date(ts*1000),p=function(n){return (n<10?'0':'')+n};return p(t.getDate())+'/'+p(t.getMonth()+1)+' '+p(t.getHours())+':'+p(t.getMinutes())}
+function fmtS(v,d){return (v>=0?'+':'')+v.toFixed(d)}
+function fmtBig(v){var a=Math.abs(v);return a>=1e9?(v/1e9).toFixed(2)+'B':a>=1e6?(v/1e6).toFixed(2)+'M':a>=1e3?(v/1e3).toFixed(1)+'K':v.toFixed(2)}
+function rel(ts){var m=Math.round((ts-Date.now()/1000)/60);return m<60?m+' د':m<1440?Math.floor(m/60)+' س':Math.floor(m/1440)+' ي'}
+function pipS(v){var d=st.data;return (d&&d.pip&&v>0)?' · '+(v/d.pip).toFixed(1)+' pip':''}
+function chip(t,c){return '<span class="chip"'+(c?' style="color:'+c+';border-color:'+c+'"':'')+'>'+t+'</span>'}
+function upcoming(d){var now=Date.now()/1000;return (d.events||[]).filter(function(e){return e.time>now-3600}).slice(0,4)}
+function spark(a,col){
+  if(!a||a.length<2)return '<div class="nt">قراءات غير كافية بعد</div>';
+  var w=220,h=38,mn=Infinity,mx=-Infinity,t0=a[0][0],t1=a[a.length-1][0];
+  a.forEach(function(p){if(p[1]<mn)mn=p[1];if(p[1]>mx)mx=p[1]});
+  var r=mx-mn||1,tt=t1-t0||1;
+  var pts=a.map(function(p){return ((p[0]-t0)/tt*w).toFixed(1)+','+(h-2-(p[1]-mn)/r*(h-4)).toFixed(1)}).join(' ');
+  return '<div style="direction:ltr"><svg class="spk" viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none"><polyline points="'+pts+'" fill="none" stroke="'+col+'" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg></div>';
+}
+function paintX(){
+  var d=st.data,b=$('xbar');if(!d){b.innerHTML='';b.style.display='none';return}
+  var cls=d.asset_class,h='',dv=d.deriv;
+  if(cls==='crypto'){
+    if(st.ind.fund){
+      var c=d.crypto;
+      if(c&&c.n&&(c.funding||c.oi)){
+        var f=c.funding,o=c.oi;
+        if(f)h+=chip('تمويل <bdi class="n">'+f.now.toFixed(4)+'%</bdi>',Math.abs(f.now)>=0.05?'#d4b36a':'')+chip('أعلى 7 أيام <bdi class="n">'+f.max.toFixed(4)+'%</bdi>')+chip('أدنى <bdi class="n">'+f.min.toFixed(4)+'%</bdi>');
+        if(o)h+=chip('عقود مفتوحة <bdi class="n">'+fmtBig(o.now)+'</bdi>')+(o.change_pct!=null?chip('تغيرها 7 أيام <bdi class="n">'+fmtS(o.change_pct,1)+'%</bdi>'):'');
+      }else h+=chip('بدأ حفظ التمويل والعقود المفتوحة، وتظهر الإحصاءات بعد عدة قراءات');
+    }
+  }else{
+    if(st.ind.der&&dv){
+      if(dv.state)h+=chip(dv.state.label,STC[dv.state.code]);
+      if(dv.zscore)h+=chip('Z <bdi class="n">'+fmtS(dv.zscore.value,2)+'</bdi> '+dv.zscore.label,Math.abs(dv.zscore.value)>=2?'#d4b36a':'');
+    }
+    if(d.pip&&d.atr)h+=chip('ATR <bdi class="n">'+(d.atr/d.pip).toFixed(1)+'</bdi> pip');
+    if(st.sessArr){
+      var now=Date.now()/1000,on=SESS.filter(function(s){return sessOpen(s,now)}).map(function(s){return s.n});
+      h+=chip(on.length?'جلسة: '+on.join(' + '):'خارج الجلسات الكبرى');
+    }
+    if(st.ind.news){var u=upcoming(d)[0];if(u)h+=chip((u.country||'')+' '+u.title+' <bdi class="n">'+(u.time>Date.now()/1000?'بعد '+rel(u.time):'صدر الآن')+'</bdi>','#d4b36a')}
+  }
+  b.innerHTML=h;b.style.display=h?'flex':'none';
+}
+function xBlock(){
+  var d=st.data;if(!d)return '';var cls=d.asset_class,h='',dv=d.deriv;
+  if(cls==='crypto'){
+    if(!st.ind.fund)return '';
+    var c=d.crypto;
+    h+='<div><h5>التمويل والعقود المفتوحة — آخر 7 أيام</h5>';
+    if(!c||!c.n)h+='<div class="nt">لا توجد قراءات محفوظة بعد. يحفظ البوت قراءة كل 5 دقائق، وتظهر القيم العظمى والصغرى بعد بضع ساعات.</div>';
+    else{
+      var f=c.funding,o=c.oi;
+      if(f){h+='<table class="n"><tr><td>التمويل الآن</td><td>'+f.now.toFixed(4)+'%</td></tr>'+
+        '<tr><td>أعلى تمويل</td><td>'+f.max.toFixed(4)+'% · '+fmtT(f.max_ts)+'</td></tr>'+
+        '<tr><td>أدنى تمويل</td><td>'+f.min.toFixed(4)+'% · '+fmtT(f.min_ts)+'</td></tr></table>'+spark(c.series.funding,'#d4b36a')}
+      if(o){h+='<table class="n" style="margin-top:6px"><tr><td>العقود المفتوحة الآن</td><td>'+fmtBig(o.now)+'</td></tr>'+
+        '<tr><td>الأعلى</td><td>'+fmtBig(o.max)+' · '+fmtT(o.max_ts)+'</td></tr>'+
+        '<tr><td>الأدنى</td><td>'+fmtBig(o.min)+' · '+fmtT(o.min_ts)+'</td></tr>'+
+        (o.change_pct!=null?'<tr><td>التغير</td><td>'+fmtS(o.change_pct,2)+'%</td></tr>':'')+'</table>'+spark(c.series.oi,'#7fb4c9')}
+      h+='<div class="nt">'+c.n+' قراءة منذ '+fmtT(c.since)+'. تمويل موجب مرتفع يعني ازدحام مراكز الشراء، وارتفاع العقود المفتوحة مع السعر يعني دخول مراكز جديدة؛ هذه سياق وليست إشارة وحدها.</div>';
+    }
+    return h+'</div>';
+  }
+  if(st.ind.der&&dv&&dv.state){
+    var s=dv.state,z=dv.zscore,ex=(dv.extrema||[]).slice(-1)[0];
+    h+='<div><h5>المشتقات الرياضية للسعر</h5><table class="n">'+
+      '<tr><td>الحالة</td><td style="color:'+STC[s.code]+'">'+s.label+'</td></tr>'+
+      '<tr><td>السرعة (المشتقة 1)</td><td>'+fmtS(s.d1,3)+'% / شمعة</td></tr>'+
+      '<tr><td>ترتيبها بين آخر 100 شمعة</td><td>'+s.d1_pctile+'%</td></tr>'+
+      '<tr><td>أقصى سرعة صعود</td><td>'+fmtS(s.d1_max,3)+'% · '+fmtT(s.d1_max_time)+'</td></tr>'+
+      '<tr><td>أقصى سرعة هبوط</td><td>'+fmtS(s.d1_min,3)+'% · '+fmtT(s.d1_min_time)+'</td></tr>'+
+      '<tr><td>التسارع (المشتقة 2)</td><td>'+fmtS(s.d2,4)+'</td></tr>'+
+      (s.d2_max!=null?'<tr><td>مدى التسارع</td><td>'+fmtS(s.d2_min,4)+' إلى '+fmtS(s.d2_max,4)+'</td></tr>':'')+
+      (ex?'<tr><td>آخر نقطة انعطاف</td><td>'+(ex.kind==='max'?'قمة':'قاع')+' '+fmtP(ex.price)+' قبل '+ex.bars_ago+' شمعة</td></tr>':'')+
+      '</table><div class="nt">'+s.note+'</div>'+
+      '<div class="nt">الدوائر البنفسجية على الشارت هي نقاط الانعطاف (تغير اتجاه السرعة). المشتقات تُحسب على سعر منعَّم فتتأخر شمعة أو اثنتين وتضخم التذبذب القصير؛ هي مقياس زخم لا إشارة دخول مستقلة.</div></div>';
+    if(z)h+='<div><h5>الانحراف عن المتوسط (Z-score)</h5><table class="n"><tr><td>الحالي</td><td>'+fmtS(z.value,2)+' · '+z.label+'</td></tr>'+
+      '<tr><td>أعلى / أدنى (100 شمعة)</td><td>'+fmtS(z.max,2)+' / '+fmtS(z.min,2)+'</td></tr>'+
+      (d.pip&&d.atr?'<tr><td>ATR</td><td>'+(d.atr/d.pip).toFixed(1)+' pip</td></tr>':'')+'</table>'+
+      '<div class="nt">يقيس بُعد الإغلاق عن متوسط 50 شمعة بوحدة الانحراف المعياري. قيمة تتجاوز ±2 تعني تمدداً غير معتاد، وقد يستمر في الاتجاهات القوية.</div></div>';
+  }
+  var u=st.ind.news?upcoming(d):[];
+  if(u.length)h+='<div><h5>أحداث اقتصادية قريبة</h5>'+u.map(function(e){
+    return '<div class="nt"><b class="n">'+(e.country||'')+'</b> '+e.title+' <bdi class="n">'+fmtT(e.time)+'</bdi>'+
+      (e.forecast?' · توقع '+e.forecast:'')+(e.previous?' · سابق '+e.previous:'')+'</div>'}).join('')+'</div>';
+  return h;
 }
 
 // ===== طبقة الرسم =====
@@ -2426,7 +2749,20 @@ function draw(){
   if(st.ind.news)(d.events||[]).forEach(function(e){
     var x=X(e.time);if(x==null||x<0||x>right)return;
     ctx.strokeStyle='rgba(212,179,106,.5)';ctx.setLineDash([3,5]);ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x+.5,0);ctx.lineTo(x+.5,h);ctx.stroke();ctx.setLineDash([]);
-    if(st.mode==='full'){ctx.save();ctx.translate(x-3,6);ctx.rotate(Math.PI/2);ctx.fillStyle='rgba(212,179,106,.9)';ctx.font='11px sans-serif';ctx.fillText('USD '+e.title,0,0);ctx.restore()}});
+    if(st.mode==='full'){ctx.save();ctx.translate(x-3,6);ctx.rotate(Math.PI/2);ctx.fillStyle='rgba(212,179,106,.9)';ctx.font='11px sans-serif';ctx.fillText((e.country||'USD')+' '+e.title,0,0);ctx.restore()}});
+  if(st.sessArr){var cs0=d.candles;SESS.forEach(function(s,si){
+    ctx.fillStyle=s.c;ctx.globalAlpha=.6;var run=null;
+    for(var i=0;i<=cs0.length;i++){
+      var on=i<cs0.length&&sessAt(si,i);
+      if(on&&run===null)run=i;
+      if(!on&&run!==null){
+        var a=run;run=null;var x1=X(cs0[a].time),x2=i<cs0.length?X(cs0[i].time):null;
+        if(x2==null&&i>1){var xl=X(cs0[i-1].time),xp=X(cs0[i-2].time);if(xl!=null&&xp!=null)x2=xl+(xl-xp)}
+        if(x1==null||x2==null||x2<0||x1>right)continue;
+        ctx.fillRect(Math.max(0,x1),2+si*4,Math.max(1,Math.min(x2,right)-Math.max(0,x1)),3);
+      }
+    }
+    ctx.globalAlpha=1})}
   var P=d.plan;
   if(st.ind.plan&&P&&P.side){
     var last=d.candles[d.candles.length-1],x0=X(last.time);if(x0==null)x0=right-60;x0=Math.min(Math.max(0,x0),right-20);
@@ -2483,8 +2819,8 @@ chart.subscribeCrosshairMove(function(p){
   if(!row)return;
   var chg=row.open?((row.close-row.open)/row.open*100):0,col=row.close>=row.open?'#38d9a9':'#ff6f59';
   $('legend').innerHTML='<b>'+st.sym+'</b> · '+st.tf+' &nbsp; O <b>'+fmtP(row.open)+'</b> H <b>'+fmtP(row.high)+'</b> L <b>'+fmtP(row.low)+'</b> C <b style="color:'+col+'">'+fmtP(row.close)+'</b> <span style="color:'+col+'">'+(chg>=0?'+':'')+chg.toFixed(2)+'%</span>';
-  if(!p||p.time==null){rsiC.clearCrosshairPosition();macdC.clearCrosshairPosition();return}
-  try{rsiC.setCrosshairPosition(NaN,p.time,rsiS);macdC.setCrosshairPosition(NaN,p.time,mL)}catch(e){}
+  if(!p||p.time==null){rsiC.clearCrosshairPosition();macdC.clearCrosshairPosition();derC.clearCrosshairPosition();return}
+  try{rsiC.setCrosshairPosition(NaN,p.time,rsiS);macdC.setCrosshairPosition(NaN,p.time,mL);derC.setCrosshairPosition(NaN,p.time,derH)}catch(e){}
 });
 
 // ===== قائمة الأصول =====
@@ -3110,7 +3446,7 @@ def api_calendar():
     refresh_calendar()
     now = time.time()
     with _cal_lock:
-        evs = [e for e in _cal["events"] if -3600 <= e["ts"] - now <= 7 * 86400]
+        evs = [e for e in _cal["events"] if e["country"] in CAL_CURRENCIES and -3600 <= e["ts"] - now <= 7 * 86400]
         ok, fetched = _cal["ok"], _cal["fetched"]
     out = [{"time": _local(e["ts"], "%m-%d %H:%M"), "title_ar": e["title_ar"], "title": e["title"],
             "forecast": e["forecast"], "previous": e["previous"], "actual": e["actual"],
@@ -3159,6 +3495,7 @@ def main():
                 ",".join(f"{s}:{t}" for s, t in parse_watchlist()))
     threading.Thread(target=tracker_loop, daemon=True).start()
     threading.Thread(target=scanner_loop, daemon=True).start()
+    threading.Thread(target=deriv_loop, daemon=True).start()
     if CALENDAR_ENABLED:
         threading.Thread(target=calendar_loop, daemon=True).start()
     run_flask()
