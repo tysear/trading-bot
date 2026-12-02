@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v5.7 (web)
+Quant Trading Bot v5.7.1 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -449,12 +449,19 @@ def get_fear_greed():
         return None
 
 
-def get_derivatives(symbol):
-    pair = symbol[:-4] + "USDT"
-    key = f"deriv_{pair}"
-    cached = cache_get(key, 300)
-    if cached:
-        return cached
+DERIV_DIAG = {"ok": {}, "failed": {}, "last_try": 0.0}
+_hl_cache = {"ts": 0.0, "data": None}
+
+
+def _fnum(v):
+    try:
+        x = float(v)
+        return x if np.isfinite(x) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _deriv_binance(pair, base):
     out = {}
     r = http_get(f"{BINANCE_FUTURES}/fapi/v1/premiumIndex", {"symbol": pair})
     try:
@@ -466,16 +473,101 @@ def get_derivatives(symbol):
         out["open_interest"] = float(r.json()["openInterest"])
     except (AttributeError, KeyError, ValueError, TypeError):
         pass
-    if "funding_rate_pct" not in out:  # بديل عند حظر Binance Futures من منطقة السيرفر
-        r = http_get("https://api.bybit.com/v5/market/tickers", {"category": "linear", "symbol": pair})
+    return out
+
+
+def _deriv_bybit(pair, base):
+    out = {}
+    r = http_get("https://api.bybit.com/v5/market/tickers", {"category": "linear", "symbol": pair})
+    try:
+        item = r.json()["result"]["list"][0]
+        f, o = _fnum(item.get("fundingRate")), _fnum(item.get("openInterest"))
+        if f is not None:
+            out["funding_rate_pct"] = f * 100
+        if o is not None:
+            out["open_interest"] = o
+    except (AttributeError, KeyError, IndexError, TypeError):
+        pass
+    return out
+
+
+def _deriv_okx(pair, base):
+    out = {}
+    inst = f"{base}-USDT-SWAP"
+    r = http_get("https://www.okx.com/api/v5/public/funding-rate", {"instId": inst})
+    try:
+        f = _fnum(r.json()["data"][0]["fundingRate"])
+        if f is not None:
+            out["funding_rate_pct"] = f * 100
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+        pass
+    r = http_get("https://www.okx.com/api/v5/public/open-interest", {"instType": "SWAP", "instId": inst})
+    try:
+        d0 = r.json()["data"][0]
+        o = _fnum(d0.get("oiCcy")) or _fnum(d0.get("oi"))
+        if o is not None:
+            out["open_interest"] = o
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+        pass
+    return out
+
+
+def _deriv_hyperliquid(pair, base):
+    # التمويل عندهم بالساعة؛ نضربه في 8 ليكافئ تمويل 8 ساعات المعتاد
+    out = {}
+    now = time.time()
+    if not _hl_cache["data"] or now - _hl_cache["ts"] > 60:
         try:
-            item = r.json()["result"]["list"][0]
-            out["funding_rate_pct"] = float(item["fundingRate"]) * 100
-            if "open_interest" not in out:
-                out["open_interest"] = float(item["openInterest"])
-            out["source"] = "Bybit"
-        except (AttributeError, KeyError, IndexError, ValueError, TypeError):
-            pass
+            r = requests.post("https://api.hyperliquid.xyz/info", json={"type": "metaAndAssetCtxs"}, headers=HEADERS, timeout=12)
+            if r.status_code == 200:
+                _hl_cache["data"], _hl_cache["ts"] = r.json(), now
+            else:
+                logger.warning("HTTP %s from api.hyperliquid.xyz", r.status_code)
+        except (requests.RequestException, ValueError) as e:
+            logger.warning("Request failed hyperliquid: %s", e)
+    data = _hl_cache["data"]
+    try:
+        names = [u["name"] for u in data[0]["universe"]]
+        ctx = data[1][names.index(base)]
+        f, o = _fnum(ctx.get("funding")), _fnum(ctx.get("openInterest"))
+        if f is not None:
+            out["funding_rate_pct"] = f * 8 * 100
+        if o is not None:
+            out["open_interest"] = o
+    except (TypeError, ValueError, IndexError, KeyError):
+        pass
+    return out
+
+
+DERIV_SOURCES = [("Binance", _deriv_binance), ("Bybit", _deriv_bybit), ("OKX", _deriv_okx), ("Hyperliquid", _deriv_hyperliquid)]
+
+
+def get_derivatives(symbol):
+    """التمويل والعقود المفتوحة: نجرّب المصادر بالترتيب حتى نحصل على القيمتين (أو أكبر ما يتوفر)."""
+    base = symbol[:-4]
+    pair = base + "USDT"
+    key = f"deriv_{pair}"
+    cached = cache_get(key, 300)
+    if cached:
+        return cached
+    out = {}
+    DERIV_DIAG["last_try"] = time.time()
+    for name, fn in DERIV_SOURCES:
+        if "funding_rate_pct" in out and "open_interest" in out:
+            break
+        try:
+            got = fn(pair, base)
+        except Exception:
+            logger.exception("deriv source %s failed", name)
+            got = {}
+        if got:
+            for k, v in got.items():
+                out.setdefault(k, v)
+            out.setdefault("source", name)
+            DERIV_DIAG["ok"][name] = time.time()
+            DERIV_DIAG["failed"].pop(name, None)
+        else:
+            DERIV_DIAG["failed"][name] = time.time()
     return cache_set(key, out) if out else None
 
 
@@ -2212,6 +2304,9 @@ def chart_payload(symbol, interval):
             _deriv_last[symbol] = time.time()
             threading.Thread(target=lambda: record_deriv(symbol), daemon=True).start()
         out["crypto"] = deriv_history(symbol)
+        if out["crypto"] is not None:
+            out["crypto"]["diag"] = {"ok": sorted(DERIV_DIAG["ok"]), "failed": sorted(DERIV_DIAG["failed"]),
+                                     "tried": bool(DERIV_DIAG["last_try"])}
     out["plan"] = None
     try:
         ind = compute_indicators(df, interval)
@@ -2666,7 +2761,8 @@ function paintX(){
         var f=c.funding,o=c.oi;
         if(f)h+=chip('تمويل <bdi class="n">'+f.now.toFixed(4)+'%</bdi>',Math.abs(f.now)>=0.05?'#d4b36a':'')+chip('أعلى 7 أيام <bdi class="n">'+f.max.toFixed(4)+'%</bdi>')+chip('أدنى <bdi class="n">'+f.min.toFixed(4)+'%</bdi>');
         if(o)h+=chip('عقود مفتوحة <bdi class="n">'+fmtBig(o.now)+'</bdi>')+(o.change_pct!=null?chip('تغيرها 7 أيام <bdi class="n">'+fmtS(o.change_pct,1)+'%</bdi>'):'');
-      }else h+=chip('بدأ حفظ التمويل والعقود المفتوحة، وتظهر الإحصاءات بعد عدة قراءات');
+      }else{var dg=c&&c.diag;
+        h+=(dg&&dg.tried&&!dg.ok.length&&dg.failed.length)?chip('تعذر جلب التمويل من: '+dg.failed.join('، ')+' (محجوبة من الخادم أو معطلة)','#ff6f59'):chip('بدأ حفظ التمويل والعقود المفتوحة، وتظهر الإحصاءات بعد عدة قراءات')}
     }
   }else{
     if(st.ind.der&&dv){
@@ -2688,7 +2784,7 @@ function xBlock(){
     if(!st.ind.fund)return '';
     var c=d.crypto;
     h+='<div><h5>التمويل والعقود المفتوحة — آخر 7 أيام</h5>';
-    if(!c||!c.n)h+='<div class="nt">لا توجد قراءات محفوظة بعد. يحفظ البوت قراءة كل 5 دقائق، وتظهر القيم العظمى والصغرى بعد بضع ساعات.</div>';
+    if(!c||!c.n)h+='<div class="nt">'+((c&&c.diag&&c.diag.tried&&!c.diag.ok.length&&c.diag.failed.length)?'تعذر الوصول إلى '+c.diag.failed.join('، ')+' من الخادم، فلا قراءات. ':'')+'لا توجد قراءات محفوظة بعد. يحفظ البوت قراءة كل 5 دقائق، وتظهر القيم العظمى والصغرى بعد بضع ساعات.</div>';
     else{
       var f=c.funding,o=c.oi;
       if(f){h+='<table class="n"><tr><td>التمويل الآن</td><td>'+f.now.toFixed(4)+'%</td></tr>'+
