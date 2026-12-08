@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v5.9 (web)
+Quant Trading Bot v5.9.1 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -1807,7 +1807,7 @@ ALERT_HINTS = {
     "choch_bear": "كُسر آخر قاع هيكلي بعد اتجاه صاعد. قد تكون بداية تحول هابط وتحتاج تأكيداً.",
     "ob_bull": "السعر عاد إلى آخر شمعة هابطة سبقت اندفاعاً صاعداً. منطقة قد يتفاعل عندها السعر.",
     "ob_bear": "السعر عاد إلى آخر شمعة صاعدة سبقت اندفاعاً هابطاً. منطقة قد يتفاعل عندها السعر.",
-    "hunt_full": "اجتمعت إشارات 1h و4h و1d والمشتقة في جهة واحدة. هذا شرطك للدخول، وليس ضماناً؛ راجع الخبر القادم والخطة قبل أي قرار.",
+    "hunt_full": "اجتمعت إشارات 1h و4h و1d والمشتقة في جهة واحدة مع خطة بجودة جيدة. هذا شرطك للدخول وأفضل ما أظهره الاختبار الرجعي، وليس ضماناً؛ راجع الخبر القادم والخطة قبل أي قرار.",
     "quant_buy": "الاتجاه والزخم يميلان للشراء بقوة، لكن هذه الدرجة لا تراعي الأخبار. افتح التحليل قبل أي قرار.",
     "quant_sell": "الاتجاه والزخم يميلان للبيع بقوة، لكن هذه الدرجة لا تراعي الأخبار. افتح التحليل قبل أي قرار.",
 }
@@ -2638,6 +2638,7 @@ $('run').onclick=function(){
 HUNT_DEFAULT = ("BTC-USD,ETH-USD,SOL-USD,XRP-USD,BNB-USD,GC=F,SI=F,EURUSD=X,GBPUSD=X,USDJPY=X,AUDUSD=X,USDCAD=X,"
                 "NVDA,AAPL,TSLA,MSFT")
 HUNT_TTL = 240
+HUNT_ALERT_ALL = os.environ.get("HUNT_ALERT_ALL", "0") == "1"  # 1: تنبيه لكل توافق كامل وليس لذي الجودة الجيدة فقط
 _hunt_state = {}   # آخر حالة لكل رمز لإرسال تنبيه عند الانتقال إلى توافق كامل فقط
 HUNT_NAMES = {"GC=F": "الذهب", "SI=F": "الفضة", "BTC-USD": "BTC", "ETH-USD": "ETH", "SOL-USD": "SOL", "XRP-USD": "XRP",
               "BNB-USD": "BNB"}
@@ -2698,6 +2699,7 @@ def hunt_one(sym):
                 item["status"] = "invalid"
             elif not miss:
                 item["status"] = "full"
+                item["top"] = plan["quality"] == "جيدة"
             elif len(miss) == 1:
                 item["status"] = "near"
             else:
@@ -2724,22 +2726,23 @@ def hunt_all(symbols):
     with ThreadPoolExecutor(max_workers=4) as ex:
         items = list(ex.map(hunt_one, symbols))
     qrank = {"جيدة": 0, "متوسطة": 1, "ضعيفة": 2}
-    items.sort(key=lambda x: (HUNT_ORDER.get(x["status"], 9), qrank.get((x.get("plan") or {}).get("quality"), 3)))
+    items.sort(key=lambda x: (0 if x.get("top") else 1, HUNT_ORDER.get(x["status"], 9), qrank.get((x.get("plan") or {}).get("quality"), 3)))
     return items
 
 
 def hunt_loop():
-    # يرسل تنبيهاً واحداً عند انتقال أصل إلى «توافق كامل»، ولا يكرره إلا بعد زوال التوافق
+    # تنبيه واحد عند انتقال أصل إلى «توافق كامل + جودة جيدة»، ولا يكرره إلا بعد زوال الحالة
     time.sleep(90)
     while True:
         try:
             for it in hunt_all(hunt_symbols()):
                 sym, prev = it["symbol"], _hunt_state.get(it["symbol"])
-                _hunt_state[sym] = it["status"]
-                if it["status"] == "full" and prev != "full":
+                key_state = "top" if it.get("top") else it["status"]
+                _hunt_state[sym] = key_state
+                if it["status"] == "full" and (it.get("top") or HUNT_ALERT_ALL) and prev not in ("top", "full" if HUNT_ALERT_ALL else "top"):
                     p = it["plan"]
                     side = it["side"]
-                    text = (f"توافق كل الإشارات {'شراء' if side > 0 else 'بيع'}: الاتجاه 1h/4h/1d والمشتقة، "
+                    text = (f"صفقة مكتملة {'شراء' if side > 0 else 'بيع'}: توافق 1h/4h/1d والمشتقة، "
                             f"جودة الخطة {p['quality']}، الوقف {fmt_price(p['sl'])}، الهدف1 {fmt_price(p['tp1'])}")
                     alert = save_alert(sym, "1h", "hunt_full", side, it["price"], it["action"] or "", text)
                     if alert:
@@ -2771,6 +2774,8 @@ button:disabled{opacity:.5;cursor:default}
 label.k{font-size:13px;color:var(--mute);display:flex;gap:6px;align-items:center}
 #st{color:var(--mute);font-size:13px;min-height:22px;margin:10px 0 4px}
 .card{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px 14px;margin-top:10px;border-inline-start:4px solid var(--hair)}
+.card.top{background:linear-gradient(90deg,rgba(212,179,106,.10),var(--panel) 40%)}
+.tag.top{background:var(--wait);color:var(--bg);border-color:var(--wait);font-weight:600}
 .card.full.buy{border-inline-start-color:var(--buy)}.card.full.sell{border-inline-start-color:var(--sell)}
 .card.near{border-inline-start-color:var(--wait)}
 .top{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline}
@@ -2795,7 +2800,8 @@ label.k{font-size:13px;color:var(--mute);display:flex;gap:6px;align-items:center
 <div class="bar">
   <input id="syms" placeholder="BTC-USD,GC=F,EURUSD=X,NVDA" aria-label="الرموز">
   <button id="go">افحص الآن</button>
-  <label class="k"><input type="checkbox" id="onlyfull"> المكتمل فقط</label>
+  <label class="k"><input type="checkbox" id="onlytop"> الأفضل فقط (توافق + جودة جيدة)</label>
+  <label class="k"><input type="checkbox" id="onlyfull"> كل توافق كامل</label>
   <label class="k">رصيد $ <input class="num" id="bal" inputmode="decimal" placeholder="اختياري"></label>
   <label class="k">مخاطرة % <input class="num" id="rk" inputmode="decimal" value="1"></label>
   <a class="b" id="back" href="/chart">الشارت</a>
@@ -2803,7 +2809,7 @@ label.k{font-size:13px;color:var(--mute);display:flex;gap:6px;align-items:center
 <div id="st"></div>
 <div id="out"></div>
 <div class="note"><b>كيف تقرأ الصفحة</b><br>
-«توافق كامل» يعني أن اتجاه 1h و4h و1d واتجاه المشتقة تشير كلها إلى جهة خطة البوت. الأطر 4h و1d تُحسب على شموع مكتملة فقط. «قريب» يعني إشارة واحدة ناقصة.<br>
+«صفقة مكتملة · جودة جيدة» هي توافق كامل مع جودة خطة «جيدة»، وهي الحالة التي أظهر الاختبار الرجعي (الذهب وEUR/USD وBTC) أنها الأكثر ثباتاً، لكن بعينات صغيرة (33–40 صفقة لكل أصل). «توافق كامل» يعني أن اتجاه 1h و4h و1d واتجاه المشتقة تشير كلها إلى جهة خطة البوت. الأطر 4h و1d تُحسب على شموع مكتملة فقط. «قريب» يعني إشارة واحدة ناقصة.<br>
 إن أدخلت رصيدك ونسبة المخاطرة، تظهر قيمة المخاطرة بالدولار والحجم الاسمي الذي يجعل الخسارة عند الوقف تساوي هذه القيمة. حوّله إلى لوت حسب أصلك وعقده عند وسيطك.<br>
 <b>تحذير:</b> لم يثبت بعد أن هذا التوافق يمنح أفضلية. افحصه في صفحة الاختبار الرجعي قبل الاعتماد عليه، وراجع الخبر القادم وفروق الأسعار قبل أي دخول.</div>
 </main>
@@ -2824,15 +2830,16 @@ function sizing(it){var b=parseFloat($('bal').value),r=parseFloat($('rk').value)
  var risk=b*r/100,not=risk/(it.plan.risk_pct/100);
  return '<div><small>مخاطرة ('+r+'%)</small><span class="n">$'+risk.toFixed(2)+'</span></div><div><small>حجم اسمي</small><span class="n">$'+not.toFixed(0)+'</span></div>'}
 function card(it){
- var side=it.side>0?'buy':it.side<0?'sell':'',h='<div class="card '+(it.status==='full'?'full '+side:it.status==='near'?'near':'')+'">';
+ var side=it.side>0?'buy':it.side<0?'sell':'',h='<div class="card '+(it.top?'top ':'')+(it.status==='full'?'full '+side:it.status==='near'?'near':'')+'">';
  h+='<div class="top"><span class="sym">'+esc(it.name)+'</span><span class="px n">'+esc(it.symbol)+' · '+px(it.price)+'</span>';
+ if(it.top)h+='<span class="tag top">صفقة مكتملة · جودة جيدة</span>';
  if(it.status==='full')h+='<span class="tag '+side+'">توافق كامل · '+(it.side>0?'شراء':'بيع')+'</span>';
  else if(it.status==='near')h+='<span class="tag wait">قريب 3/4 · '+(it.side>0?'شراء':'بيع')+'</span>';
  else if(it.status==='partial')h+='<span class="tag">'+it.aligned+'/4 · '+(it.side>0?'شراء':'بيع')+'</span>';
  else if(it.status==='wait')h+='<span class="tag">انتظار</span>';
  else if(it.status==='invalid')h+='<span class="tag wait">الخطة لا تصح عند السعر الحالي</span>';
  else h+='<span class="tag">'+esc(it.error||'خطأ')+'</span>';
- if(it.plan)h+='<span class="tag">جودة الخطة: '+esc(it.plan.quality)+'</span>';
+ if(it.plan&&!it.top)h+='<span class="tag">جودة الخطة: '+esc(it.plan.quality)+'</span>';
  h+='</div>';
  if(it.trends)h+=chips(it);
  if(it.status==='wait')h+='<div class="mu">'+esc(it.note||'')+'</div>';
@@ -2846,9 +2853,9 @@ function card(it){
  if(it.news)h+='<div class="warn">⚠ حدث أمريكي قريب: '+esc(it.news.title)+' '+(it.news.mins>=0?'بعد '+it.news.mins+' د':'قبل '+(-it.news.mins)+' د')+'. تتسع فروق الأسعار وقت الصدور.</div>';
  return h+'</div>'}
 function render(){
- if(!last)return;var only=$('onlyfull').checked,items=last.items.filter(function(i){return !only||i.status==='full'}),h='',full=last.items.filter(function(i){return i.status==='full'}).length,near=last.items.filter(function(i){return i.status==='near'}).length;
- $('st').textContent='آخر فحص '+new Date(last.ts*1000).toLocaleTimeString('ar')+' · توافق كامل: '+full+' · قريب: '+near+' · من '+last.items.length+' أصل';
- if(!items.length){$('out').innerHTML='<div class="card mu">لا توجد صفقات بتوافق كامل الآن. هذا طبيعي في أغلب الأوقات؛ انتظار الإعداد الكامل جزء من القاعدة.</div>';return}
+ if(!last)return;var ot=$('onlytop').checked,only=$('onlyfull').checked,items=last.items.filter(function(i){return ot?i.top:only?i.status==='full':true}),h='',top=last.items.filter(function(i){return i.top}).length,full=last.items.filter(function(i){return i.status==='full'}).length,near=last.items.filter(function(i){return i.status==='near'}).length;
+ $('st').textContent='آخر فحص '+new Date(last.ts*1000).toLocaleTimeString('ar')+' · أفضل صفقات: '+top+' · توافق كامل: '+full+' · قريب: '+near+' · من '+last.items.length+' أصل';
+ if(!items.length){$('out').innerHTML='<div class="card mu">لا توجد صفقة بهذا الشرط الآن. هذا طبيعي في أغلب الأوقات: الاختبار الرجعي وجد أقل من صفقة أسبوعياً للأصل الواحد.</div>';return}
  $('out').innerHTML=items.map(card).join('')}
 function run(){
  if(busy)return;busy=true;$('go').disabled=true;$('st').textContent='جارٍ الفحص… قد يستغرق دقيقة';
@@ -2857,7 +2864,7 @@ function run(){
  fetch(url,{headers:HDR}).then(function(r){return r.json()}).then(function(d){
   if(d.error){$('st').textContent=d.error;return}last=d;render()
  }).catch(function(){$('st').textContent='تعذر الاتصال بالخادم'}).then(function(){busy=false;$('go').disabled=false})}
-$('go').onclick=run;$('onlyfull').onchange=render;$('bal').oninput=function(){sv('hunt_bal',this.value);render()};$('rk').oninput=function(){sv('hunt_rk',this.value);render()};
+$('go').onclick=run;$('onlyfull').onchange=render;$('onlytop').onchange=render;$('bal').oninput=function(){sv('hunt_bal',this.value);render()};$('rk').oninput=function(){sv('hunt_rk',this.value);render()};
 run();setInterval(run,300000);
 })();
 </script></body></html>"""
