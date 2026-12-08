@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v5.7.1 (web)
+Quant Trading Bot v5.9 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -1807,6 +1807,7 @@ ALERT_HINTS = {
     "choch_bear": "كُسر آخر قاع هيكلي بعد اتجاه صاعد. قد تكون بداية تحول هابط وتحتاج تأكيداً.",
     "ob_bull": "السعر عاد إلى آخر شمعة هابطة سبقت اندفاعاً صاعداً. منطقة قد يتفاعل عندها السعر.",
     "ob_bear": "السعر عاد إلى آخر شمعة صاعدة سبقت اندفاعاً هابطاً. منطقة قد يتفاعل عندها السعر.",
+    "hunt_full": "اجتمعت إشارات 1h و4h و1d والمشتقة في جهة واحدة. هذا شرطك للدخول، وليس ضماناً؛ راجع الخبر القادم والخطة قبل أي قرار.",
     "quant_buy": "الاتجاه والزخم يميلان للشراء بقوة، لكن هذه الدرجة لا تراعي الأخبار. افتح التحليل قبل أي قرار.",
     "quant_sell": "الاتجاه والزخم يميلان للبيع بقوة، لكن هذه الدرجة لا تراعي الأخبار. افتح التحليل قبل أي قرار.",
 }
@@ -2326,6 +2327,541 @@ def chart_payload(symbol, interval):
     return out
 
 
+# ==========================================
+# اختبار رجعي لقاعدة توافق الفريمات (يعمل على الخادم لأن مصادر البيانات متاحة هناك)
+# السيناريو: إشارة عند إغلاق الشمعة، دخول عند افتتاح التالية، وقف قبل الهدف إذا لمس الاثنين في الشمعة نفسها.
+# ==========================================
+BT_LOCK = threading.Lock()
+BT_JOBS = {}
+BT_COST_PCT = {"forex": 0.012, "crypto": 0.04, "other": 0.02}  # تكلفة سبريد/انزلاق تقريبية لكل صفقة (% من السعر)
+BT_MAX_BARS = 72
+BT_WARM = 300
+BT_VARIANTS = [
+    ("all", "كل إشارات البوت"),
+    ("tf2", "+ توافق 1h و4h"),
+    ("tf3", "+ توافق 1h و4h و1d"),
+    ("full", "+ المشتقات تدعم الاتجاه"),
+    ("good", "+ جودة الخطة «جيدة»"),
+]
+
+
+def fetch_history(symbol, days):
+    if yf is None:
+        return None
+    try:
+        raw = yf.Ticker(symbol).history(period=f"{int(min(max(days, 60), 720))}d", interval="1h")
+        if raw is None or raw.empty:
+            return None
+        df = raw.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].dropna(subset=["close"])
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+        return df if len(df) >= BT_WARM + 200 else None
+    except Exception as e:
+        logger.warning("history fetch failed %s: %s", symbol, e)
+        return None
+
+
+def _bt_trend(close):
+    e1, e2 = close.ewm(span=20, adjust=False).mean(), close.ewm(span=50, adjust=False).mean()
+    return pd.Series(np.where((e1 > e2) & (close > e1), 1, np.where((e1 < e2) & (close < e1), -1, 0)), index=close.index)
+
+
+def _bt_htf(df, rule):
+    """اتجاه فريم أعلى لا يُستخدم إلا بعد اكتمال شمعته (بلا نظرة للمستقبل)."""
+    r = df.resample(rule).agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna(subset=["close"])
+    t = _bt_trend(r["close"])
+    t.index = t.index + pd.Timedelta(rule)
+    ct = df.index + pd.Timedelta(hours=1)
+    return t.reindex(t.index.union(ct)).ffill().reindex(ct).fillna(0).values
+
+
+def _bt_deriv(close):
+    s = close.ewm(span=5, adjust=False).mean()
+    d1 = (s.diff() / s * 100).ewm(span=3, adjust=False).mean()
+    eps = 0.15 * d1.rolling(100, min_periods=30).std()
+    return np.where(d1 > eps, 1, np.where(d1 < -eps, -1, 0))
+
+
+def _bt_plan(df, i):
+    w = df.iloc[max(0, i - BT_WARM + 1):i + 1]
+    times = [int(ts.timestamp()) for ts in w.index]
+    ind = compute_indicators(w, "1h")
+    score, _ = quant_score(ind)
+    ind["_score"] = score
+    action, note = level_guard(score_to_action(score), ind)
+    atr = float(atr_wilder(w["high"], w["low"], w["close"]).iloc[-1])
+    smc = smc_analysis(w, atr)
+    try:
+        dst = (deriv_analysis(w, times) or {}).get("state")
+    except Exception:
+        dst = None
+    return build_plan(action, ind, smc, w["high"].values.astype(float), w["low"].values.astype(float), note, dst)
+
+
+def _bt_sim(side, entry, sl, tp1, tp2, h, l, c, start, risk):
+    """يعيد (النتيجة، شمعة الخروج، R للخروج الكامل عند الهدف 1، R للخروج نصف/نصف)."""
+    n = len(c)
+    end = min(n - 1, start + BT_MAX_BARS - 1)
+    hit = None
+    for j in range(start, end + 1):
+        stop = l[j] <= sl if side > 0 else h[j] >= sl
+        t1 = h[j] >= tp1 if side > 0 else l[j] <= tp1
+        if stop:  # نفس الشمعة تلمس الاثنين: نفترض الوقف أولاً (تحفظ)
+            return "sl", j, -1.0, -1.0
+        if t1:
+            hit = j
+            break
+    if hit is None:
+        r = (c[end] - entry) * side / risk
+        return "to", end, r, r
+    r1 = abs(tp1 - entry) / risk
+    for j in range(hit + 1, end + 1):
+        stop = l[j] <= entry if side > 0 else h[j] >= entry
+        t2 = h[j] >= tp2 if side > 0 else l[j] <= tp2
+        if stop:
+            return "tp1", j, r1, 0.5 * r1
+        if t2:
+            return "tp1", j, r1, 0.5 * r1 + 0.5 * abs(tp2 - entry) / risk
+    rest = max(0.0, (c[end] - entry) * side / risk)
+    return "tp1", end, r1, 0.5 * r1 + 0.5 * rest
+
+
+def _bt_wilson(k, n):
+    if n == 0:
+        return None
+    z, p = 1.96, k / n
+    den = 1 + z * z / n
+    mid = (p + z * z / (2 * n)) / den
+    half = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
+    return [max(0.0, mid - half) * 100, min(1.0, mid + half) * 100]
+
+
+def _bt_stats(trades):
+    n = len(trades)
+    if n == 0:
+        return {"n": 0}
+    r1 = np.array([t["r1"] for t in trades])
+    r2 = np.array([t["r2"] for t in trades])
+    kinds = [t["kind"] for t in trades]
+    k_tp, k_sl, k_to = kinds.count("tp1"), kinds.count("sl"), kinds.count("to")
+    wins = [t["rr"] for t in trades if t["kind"] == "tp1"]
+    be = (1 / (1 + float(np.mean(wins))) * 100) if wins else None
+
+    def dd(r):
+        cum = np.cumsum(r)
+        return float((np.maximum.accumulate(np.r_[0, cum])[1:] - cum).max())
+
+    streak = best = 0
+    for x in r2:
+        streak = streak + 1 if x < 0 else 0
+        best = max(best, streak)
+    pos, neg = r2[r2 > 0].sum(), -r2[r2 < 0].sum()
+    cum2 = np.cumsum(r2)
+    step = max(1, len(cum2) // 80)
+    return {"n": n, "tp1": k_tp, "sl": k_sl, "to": k_to, "hit": k_tp / n * 100, "hit_ci": _bt_wilson(k_tp, n),
+            "breakeven_hit": be, "avg_r1": float(r1.mean()), "avg_r2": float(r2.mean()), "total_r1": float(r1.sum()),
+            "total_r2": float(r2.sum()), "max_dd_r2": dd(r2), "max_loss_streak": best,
+            "pf": float(pos / neg) if neg > 0 else None,
+            "longs": sum(1 for t in trades if t["side"] > 0), "shorts": sum(1 for t in trades if t["side"] < 0),
+            "equity": [round(float(v), 2) for v in cum2[::step]]}
+
+
+def run_backtest(symbol, days, stride, key):
+    job = BT_JOBS[key]
+    try:
+        with BT_LOCK:
+            df = fetch_history(symbol, days)
+            if df is None:
+                raise RuntimeError("تعذر جلب البيانات التاريخية لهذا الرمز")
+            n = len(df)
+            o, h, l, c = (df[k].values.astype(float) for k in ("open", "high", "low", "close"))
+            t1, t4, td, dv = _bt_trend(df["close"]).values, _bt_htf(df, "4h"), _bt_htf(df, "1D"), _bt_deriv(df["close"])
+            idxs = list(range(BT_WARM, n - 2, stride))
+            job["total"] = len(idxs)
+            plans = {}
+            for k, i in enumerate(idxs):
+                try:
+                    plans[i] = _bt_plan(df, i)
+                except Exception:
+                    plans[i] = None
+                job["done"] = k + 1
+            cls = asset_class(symbol)
+            cost_pct = BT_COST_PCT[cls]
+
+            def flt(name, i, p):
+                s = p["side"]
+                if s == 0:
+                    return False
+                if name == "all":
+                    return True
+                if not (t1[i] == s and t4[i] == s):
+                    return False
+                if name == "tf2":
+                    return True
+                if td[i] != s:
+                    return False
+                if name == "tf3":
+                    return True
+                if dv[i] != s:
+                    return False
+                return name == "full" or p.get("quality") == "جيدة"
+
+            variants = []
+            for name, label in BT_VARIANTS:
+                trades, busy = [], -1
+                for i in idxs:
+                    p = plans.get(i)
+                    if i <= busy or not p or not flt(name, i, p):
+                        continue
+                    s = p["side"]
+                    entry = o[i + 1]
+                    sl, tp1, tp2 = p["sl"], p["tp1"]["price"], p["tp2"]["price"]
+                    risk = abs(entry - sl)
+                    ok = risk > 0 and ((s > 0 and sl < entry < tp1) or (s < 0 and tp1 < entry < sl))
+                    if not ok:
+                        continue
+                    kind, j, r1, r2 = _bt_sim(s, entry, sl, tp1, tp2, h, l, c, i + 1, risk)
+                    cost_r = entry * cost_pct / 100 / risk
+                    trades.append({"kind": kind, "r1": r1 - cost_r, "r2": r2 - cost_r, "side": s, "rr": abs(tp1 - entry) / risk})
+                    busy = j
+                st = _bt_stats(trades)
+                st.update({"key": name, "label": label})
+                variants.append(st)
+            job["result"] = {"symbol": symbol, "class": cls, "days": days, "stride": stride, "bars": n,
+                             "from": str(df.index[0]), "to": str(df.index[-1]), "cost_pct": cost_pct, "variants": variants}
+            job["state"] = "done"
+    except Exception as e:
+        logger.exception("backtest failed")
+        job["state"] = "error"
+        job["error"] = str(e) if isinstance(e, RuntimeError) else "فشل الاختبار"
+    job["ts"] = time.time()
+
+
+BT_HTML = r"""<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>اختبار رجعي</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0b1317;--panel:#101b21;--raise:#16252d;--hair:#223540;--bone:#eae4d6;--mute:#8a9ba3;--buy:#38d9a9;--sell:#ff6f59;--wait:#d4b36a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--bone);font-family:"IBM Plex Sans Arabic",Tahoma,sans-serif;line-height:1.8}
+main{max-width:1040px;margin:0 auto;padding:18px 16px 60px}
+h1{font-size:20px;margin:0 0 4px}.sub{color:var(--mute);font-size:13px;margin-bottom:16px}
+.bar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px}
+select,input{background:var(--bg);color:var(--bone);border:1px solid var(--hair);border-radius:6px;padding:6px 8px;font:inherit;font-size:14px}
+input{width:84px;direction:ltr;text-align:end}
+button,a.b{background:var(--bone);color:var(--bg);border:0;border-radius:6px;padding:7px 16px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
+button:disabled{opacity:.5;cursor:default}
+#prog{height:5px;background:var(--hair);border-radius:3px;margin:14px 0 4px;overflow:hidden;display:none}
+#prog i{display:block;height:100%;width:0;background:var(--wait);transition:width .4s}
+#st{color:var(--mute);font-size:13px;min-height:22px}
+.tw{overflow-x:auto;margin-top:14px;border:1px solid var(--hair);border-radius:8px}
+table{border-collapse:collapse;width:100%;font-size:13px;white-space:nowrap}
+th,td{padding:8px 12px;text-align:end;border-bottom:1px solid var(--hair)}
+th{color:var(--mute);font-weight:500;background:var(--panel)}
+th:first-child,td:first-child{text-align:start}
+tr:last-child td{border-bottom:0}
+.n{font-variant-numeric:tabular-nums;direction:ltr;unicode-bidi:isolate}
+.up{color:var(--buy)}.dn{color:var(--sell)}.mu{color:var(--mute)}
+.warn{color:var(--wait)}
+.note{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px 14px;margin-top:14px;font-size:13px;color:var(--mute)}
+.note b{color:var(--bone);font-weight:500}
+svg{display:block;width:120px;height:26px}
+</style></head><body><main>
+<h1>اختبار رجعي لقاعدة توافق الفريمات</h1>
+<div class="sub">يشغّل خطة البوت نفسها على بيانات الساعة التاريخية ويقيس ماذا كان سيحدث. لا يغيّر شيئاً في بوتك أو تداولك.</div>
+<div class="bar">
+  <label>الرمز <select id="sym">
+    <option value="GC=F">الذهب GC=F</option><option value="EURUSD=X">EUR/USD</option><option value="GBPUSD=X">GBP/USD</option>
+    <option value="USDJPY=X">USD/JPY</option><option value="BTC-USD">BTC</option><option value="ETH-USD">ETH</option><option value="XRP-USD">XRP</option></select></label>
+  <label>المدة (يوم) <input id="days" value="300" inputmode="numeric"></label>
+  <label>كل <input id="stride" value="3" inputmode="numeric" style="width:50px"> شموع</label>
+  <button id="run">ابدأ الاختبار</button><a class="b" id="back" href="/chart">الشارت</a>
+</div>
+<div id="prog"><i></i></div><div id="st"></div>
+<div id="out"></div>
+<div class="note"><b>كيف تقرأ النتيجة</b><br>
+R وحدة المخاطرة: -1R يعني خسارة الوقف كاملاً، و+2R ربح ضعف المخاطرة. «الخروج الكامل» يقفل كل الصفقة عند الهدف 1، و«نصف/نصف» يقفل النصف عند الهدف 1 وينقل الوقف إلى الدخول ويترك النصف للهدف 2.<br>
+تُحسب تكلفة تقريبية للسبريد والانزلاق في كل صفقة. إن لمست الشمعة الوقف والهدف معاً فالوقف يُحتسب أولاً.<br>
+فريم 15 دقيقة غير متاح تاريخياً لأكثر من نحو شهرين، لذلك التوافق هنا على 1h و4h و1d.<br>
+<b>تحذير:</b> العينة الصغيرة (أقل من 30 صفقة) لا يُعتمد عليها. وكثرة المقارنات بين الشروط تزيد احتمال أن يظهر شرط «ناجح» بالمصادفة. النتيجة السابقة لا تضمن المستقبل.</div>
+</main>
+<script>
+(function(){
+var $=function(i){return document.getElementById(i)};
+var token=new URLSearchParams(location.search).get('token')||'',HDR={'X-Token':token},timer=null;
+$('back').href='/chart'+(token?'?token='+encodeURIComponent(token):'');
+function f(v,d){return v==null||!isFinite(v)?'-':Number(v).toFixed(d==null?2:d)}
+function spark(a){if(!a||a.length<2)return '';var w=120,h=26,mn=Math.min.apply(0,a.concat([0])),mx=Math.max.apply(0,a.concat([0])),r=(mx-mn)||1;
+ var p=a.map(function(v,i){return (i/(a.length-1)*w).toFixed(1)+','+(h-2-(v-mn)/r*(h-4)).toFixed(1)}).join(' ');
+ var z=(h-2-(0-mn)/r*(h-4)).toFixed(1),up=a[a.length-1]>=0;
+ return '<svg viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none"><line x1="0" x2="'+w+'" y1="'+z+'" y2="'+z+'" stroke="#223540"/><polyline points="'+p+'" fill="none" stroke="'+(up?'#38d9a9':'#ff6f59')+'" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>'}
+function show(r){
+  var h='<div class="tw"><table><tr><th>الشرط</th><th>الصفقات</th><th>وصل الهدف 1</th><th>الوقف</th><th>انتهت بالوقت</th><th>نسبة التعادل</th><th>متوسط R (كامل)</th><th>متوسط R (نصف/نصف)</th><th>إجمالي R</th><th>أقصى تراجع</th><th>أسوأ خسائر متتالية</th><th>المنحنى</th></tr>';
+  r.variants.forEach(function(v){
+    if(!v.n){h+='<tr><td>'+v.label+'</td><td class="n">0</td><td colspan="10" class="mu">لا صفقات بهذا الشرط</td></tr>';return}
+    var ci=v.hit_ci?' <span class="mu n">('+f(v.hit_ci[0],0)+'–'+f(v.hit_ci[1],0)+')</span>':'';
+    h+='<tr><td>'+v.label+(v.n<30?' <span class="warn">عينة صغيرة</span>':'')+'</td><td class="n">'+v.n+' <span class="mu">('+v.longs+'↑ '+v.shorts+'↓)</span></td>'+
+      '<td class="n">'+f(v.hit,0)+'%'+ci+'</td><td class="n">'+f(v.sl/v.n*100,0)+'%</td><td class="n">'+f(v.to/v.n*100,0)+'%</td>'+
+      '<td class="n mu">'+(v.breakeven_hit!=null?f(v.breakeven_hit,0)+'%':'-')+'</td>'+
+      '<td class="n '+(v.avg_r1>=0?'up':'dn')+'">'+f(v.avg_r1,2)+'</td><td class="n '+(v.avg_r2>=0?'up':'dn')+'">'+f(v.avg_r2,2)+'</td>'+
+      '<td class="n '+(v.total_r2>=0?'up':'dn')+'">'+f(v.total_r2,1)+'</td><td class="n">'+f(v.max_dd_r2,1)+'R</td><td class="n">'+v.max_loss_streak+'</td><td>'+spark(v.equity)+'</td></tr>';
+  });
+  h+='</table></div><div class="sub" style="margin-top:8px">'+r.symbol+' · '+r.bars+' شمعة ساعة · من '+r.from.slice(0,10)+' إلى '+r.to.slice(0,10)+' · تكلفة تقديرية '+r.cost_pct+'% لكل صفقة</div>';
+  $('out').innerHTML=h;
+}
+function poll(url){
+  fetch(url,{headers:HDR}).then(function(r){return r.json()}).then(function(j){
+    if(j.state==='running'){
+      $('prog').style.display='block';$('prog').firstChild.style.width=(j.total?Math.round(j.done/j.total*100):3)+'%';
+      $('st').textContent='جارٍ تحليل الشموع '+(j.done||0)+' / '+(j.total||'…')+' (قد يستغرق عدة دقائق)';
+      timer=setTimeout(function(){poll(url)},3000);return}
+    $('prog').style.display='none';$('run').disabled=false;
+    if(j.state==='done'){$('st').textContent='اكتمل الاختبار';show(j.result)}
+    else if(j.state==='busy'){$('st').textContent=j.error}
+    else $('st').textContent=j.error||'فشل الاختبار';
+  }).catch(function(){$('st').textContent='خطأ في الاتصال بالخادم';$('run').disabled=false});
+}
+$('run').onclick=function(){
+  clearTimeout(timer);$('out').innerHTML='';$('run').disabled=true;$('st').textContent='جارٍ البدء…';
+  var u='/api/backtest?symbol='+encodeURIComponent($('sym').value)+'&days='+encodeURIComponent($('days').value)+'&stride='+encodeURIComponent($('stride').value);
+  poll(u);
+};
+})();
+</script></body></html>
+"""
+
+
+# ==========================================
+# صيد الصفقات: ماسح يعرض الأصول التي اجتمعت فيها كل الإشارات (نفس قاعدة الاختبار الرجعي)
+# ==========================================
+HUNT_DEFAULT = ("BTC-USD,ETH-USD,SOL-USD,XRP-USD,BNB-USD,GC=F,SI=F,EURUSD=X,GBPUSD=X,USDJPY=X,AUDUSD=X,USDCAD=X,"
+                "NVDA,AAPL,TSLA,MSFT")
+HUNT_TTL = 240
+_hunt_state = {}   # آخر حالة لكل رمز لإرسال تنبيه عند الانتقال إلى توافق كامل فقط
+HUNT_NAMES = {"GC=F": "الذهب", "SI=F": "الفضة", "BTC-USD": "BTC", "ETH-USD": "ETH", "SOL-USD": "SOL", "XRP-USD": "XRP",
+              "BNB-USD": "BNB"}
+
+
+def hunt_symbols(raw=None):
+    out = []
+    for s in (raw if raw is not None else os.environ.get("HUNT_WATCHLIST", HUNT_DEFAULT)).split(","):
+        s = normalize_symbol(s.strip())
+        if s and SYMBOL_RE.match(s) and s not in out:
+            out.append(s)
+    return out[:20]
+
+
+def _hunt_trend_last(df, completed=True):
+    t = _bt_trend(df["close"]).values
+    k = -2 if completed and len(t) > 2 else -1
+    return int(t[k])
+
+
+def hunt_one(sym):
+    """يفحص رمزاً واحداً: خطة 1h + اتجاه 1h/4h/1d (شموع مكتملة للأطر العليا) + اتجاه المشتقة."""
+    hit = cache_get(f"hunt_{sym}", HUNT_TTL)
+    if hit is not None:
+        return hit
+    item = {"symbol": sym, "name": HUNT_NAMES.get(sym, sym), "class": asset_class(sym), "status": "error"}
+    try:
+        d1, d4, dd = fetch_ohlcv(sym, "1h"), fetch_ohlcv(sym, "4h"), fetch_ohlcv(sym, "1d")
+        if d1 is None or d4 is None or dd is None or len(d1) < 120 or len(d4) < 60 or len(dd) < 60:
+            item["error"] = "بيانات غير كافية"
+            return cache_set(f"hunt_{sym}", item)
+        w = d1.tail(BT_WARM)
+        plan = _bt_plan(w, len(w) - 1)
+        price = float(w["close"].iloc[-1])
+        item["price"] = price
+        tr = {"1h": _hunt_trend_last(w, False), "4h": _hunt_trend_last(d4), "1d": _hunt_trend_last(dd),
+              "der": int(_bt_deriv(w["close"])[-1])}
+        item["trends"] = tr
+        side = (plan or {}).get("side", 0)
+        item["side"] = side
+        item["action"] = (plan or {}).get("action")
+        if not plan or side == 0:
+            item["status"] = "wait"
+            item["aligned"] = 0
+            item["note"] = (plan or {}).get("note") or "لا ميزة واضحة الآن."
+            if len(set(tr.values())) == 1 and 0 not in tr.values():
+                item["note"] = "الاتجاهات الأربعة متفقة، لكن خطة البوت الكمية «انتظار» الآن (غالباً تشبع أو زخم متأخر)، فلا دخول."
+        else:
+            sl, tp1, tp2 = plan["sl"], plan["tp1"]["price"], plan["tp2"]["price"]
+            valid = (side > 0 and sl < price < tp1) or (side < 0 and tp1 < price < sl)
+            miss = [k for k, v in tr.items() if v != side]
+            item["aligned"] = 4 - len(miss)
+            item["missing"] = miss
+            item["plan"] = {"entry": price, "sl": sl, "tp1": tp1, "tp2": tp2, "rr1": plan["tp1"]["rr"],
+                            "rr2": plan["tp2"]["rr"], "risk_pct": plan["risk_pct"], "quality": plan["quality"],
+                            "notes": plan["notes"], "limit": plan.get("limit")}
+            if not valid:
+                item["status"] = "invalid"
+            elif not miss:
+                item["status"] = "full"
+            elif len(miss) == 1:
+                item["status"] = "near"
+            else:
+                item["status"] = "partial"
+        try:
+            evs = upcoming_events(2, 3)
+            if evs:
+                e = min(evs, key=lambda x: abs(x["ts"] - time.time()))
+                mins = int((e["ts"] - time.time()) / 60)
+                item["news"] = {"title": econ_title_ar(e.get("title", "")), "mins": mins}
+        except Exception:
+            pass
+    except Exception:
+        logger.exception("hunt failed for %s", sym)
+        item["error"] = "فشل الفحص"
+    return cache_set(f"hunt_{sym}", item)
+
+
+HUNT_ORDER = {"full": 0, "near": 1, "partial": 2, "invalid": 3, "wait": 4, "error": 5}
+
+
+def hunt_all(symbols):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        items = list(ex.map(hunt_one, symbols))
+    qrank = {"جيدة": 0, "متوسطة": 1, "ضعيفة": 2}
+    items.sort(key=lambda x: (HUNT_ORDER.get(x["status"], 9), qrank.get((x.get("plan") or {}).get("quality"), 3)))
+    return items
+
+
+def hunt_loop():
+    # يرسل تنبيهاً واحداً عند انتقال أصل إلى «توافق كامل»، ولا يكرره إلا بعد زوال التوافق
+    time.sleep(90)
+    while True:
+        try:
+            for it in hunt_all(hunt_symbols()):
+                sym, prev = it["symbol"], _hunt_state.get(it["symbol"])
+                _hunt_state[sym] = it["status"]
+                if it["status"] == "full" and prev != "full":
+                    p = it["plan"]
+                    side = it["side"]
+                    text = (f"توافق كل الإشارات {'شراء' if side > 0 else 'بيع'}: الاتجاه 1h/4h/1d والمشتقة، "
+                            f"جودة الخطة {p['quality']}، الوقف {fmt_price(p['sl'])}، الهدف1 {fmt_price(p['tp1'])}")
+                    alert = save_alert(sym, "1h", "hunt_full", side, it["price"], it["action"] or "", text)
+                    if alert:
+                        broadcast_alert(alert)
+                        notify(f"🎯 {sym}: {text}")
+        except Exception:
+            logger.exception("hunt loop failed")
+        time.sleep(600)
+
+
+HUNT_HTML = r"""<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>صيد الصفقات</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0b1317;--panel:#101b21;--raise:#16252d;--hair:#223540;--bone:#eae4d6;--mute:#8a9ba3;--buy:#38d9a9;--sell:#ff6f59;--wait:#d4b36a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--bone);font-family:"IBM Plex Sans Arabic",Tahoma,sans-serif;line-height:1.8}
+main{max-width:980px;margin:0 auto;padding:18px 16px 60px}
+h1{font-size:20px;margin:0 0 4px}.sub{color:var(--mute);font-size:13px;margin-bottom:14px}
+.bar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px}
+input{background:var(--bg);color:var(--bone);border:1px solid var(--hair);border-radius:6px;padding:6px 8px;font:inherit;font-size:14px;direction:ltr;text-align:start}
+#syms{flex:1;min-width:220px}
+.num{width:80px;text-align:end}
+button,a.b{background:var(--bone);color:var(--bg);border:0;border-radius:6px;padding:7px 16px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
+button.g{background:transparent;color:var(--bone);border:1px solid var(--hair)}
+button:disabled{opacity:.5;cursor:default}
+label.k{font-size:13px;color:var(--mute);display:flex;gap:6px;align-items:center}
+#st{color:var(--mute);font-size:13px;min-height:22px;margin:10px 0 4px}
+.card{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px 14px;margin-top:10px;border-inline-start:4px solid var(--hair)}
+.card.full.buy{border-inline-start-color:var(--buy)}.card.full.sell{border-inline-start-color:var(--sell)}
+.card.near{border-inline-start-color:var(--wait)}
+.top{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline}
+.sym{font-weight:600;font-size:16px}.px{color:var(--mute);font-size:13px}
+.tag{font-size:12px;border-radius:4px;padding:1px 8px;border:1px solid var(--hair);color:var(--mute)}
+.tag.buy{color:var(--buy);border-color:var(--buy)}.tag.sell{color:var(--sell);border-color:var(--sell)}.tag.wait{color:var(--wait);border-color:var(--wait)}
+.tf{display:flex;gap:6px;margin:8px 0;flex-wrap:wrap}
+.tf span{font-size:12px;padding:1px 10px;border-radius:12px;background:var(--raise);color:var(--mute)}
+.tf span.ok{background:rgba(56,217,169,.14);color:var(--buy)}.tf span.ok.s{background:rgba(255,111,89,.14);color:var(--sell)}
+.tf span.no{text-decoration:line-through}
+.pl{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px 12px;font-size:13px}
+.pl div{background:var(--raise);border-radius:6px;padding:4px 10px}.pl small{display:block;color:var(--mute);font-size:11px}
+.n{font-variant-numeric:tabular-nums;direction:ltr;unicode-bidi:isolate}
+.warn{color:var(--wait);font-size:13px;margin-top:6px}
+.mu{color:var(--mute);font-size:13px}
+.note{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px 14px;margin-top:16px;font-size:13px;color:var(--mute)}
+.note b{color:var(--bone);font-weight:500}
+.sec{margin:18px 0 0;font-size:14px;color:var(--mute);font-weight:500}
+</style></head><body><main>
+<h1>صيد الصفقات</h1>
+<div class="sub">يفحص أصولك ويعرض أولاً ما اجتمعت فيه كل الإشارات: اتجاه 1h و4h و1d واتجاه المشتقة، مع خطة البوت. قراءة آلية وليست توصية.</div>
+<div class="bar">
+  <input id="syms" placeholder="BTC-USD,GC=F,EURUSD=X,NVDA" aria-label="الرموز">
+  <button id="go">افحص الآن</button>
+  <label class="k"><input type="checkbox" id="onlyfull"> المكتمل فقط</label>
+  <label class="k">رصيد $ <input class="num" id="bal" inputmode="decimal" placeholder="اختياري"></label>
+  <label class="k">مخاطرة % <input class="num" id="rk" inputmode="decimal" value="1"></label>
+  <a class="b" id="back" href="/chart">الشارت</a>
+</div>
+<div id="st"></div>
+<div id="out"></div>
+<div class="note"><b>كيف تقرأ الصفحة</b><br>
+«توافق كامل» يعني أن اتجاه 1h و4h و1d واتجاه المشتقة تشير كلها إلى جهة خطة البوت. الأطر 4h و1d تُحسب على شموع مكتملة فقط. «قريب» يعني إشارة واحدة ناقصة.<br>
+إن أدخلت رصيدك ونسبة المخاطرة، تظهر قيمة المخاطرة بالدولار والحجم الاسمي الذي يجعل الخسارة عند الوقف تساوي هذه القيمة. حوّله إلى لوت حسب أصلك وعقده عند وسيطك.<br>
+<b>تحذير:</b> لم يثبت بعد أن هذا التوافق يمنح أفضلية. افحصه في صفحة الاختبار الرجعي قبل الاعتماد عليه، وراجع الخبر القادم وفروق الأسعار قبل أي دخول.</div>
+</main>
+<script>
+(function(){
+var $=function(i){return document.getElementById(i)};
+var token=new URLSearchParams(location.search).get('token')||'',HDR={'X-Token':token},busy=false,last=null;
+$('back').href='/chart'+(token?'?token='+encodeURIComponent(token):'');
+function ld(k){try{return localStorage.getItem(k)||''}catch(e){return ''}}
+function sv(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+$('syms').value=ld('hunt_syms');$('bal').value=ld('hunt_bal');$('rk').value=ld('hunt_rk')||'1';
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function px(v){if(v==null||!isFinite(v))return '-';var a=Math.abs(v);return Number(v).toFixed(a>=1000?1:a>=100?2:a>=1?4:6)}
+var TF=[['1h','1h'],['4h','4h'],['1d','1d'],['der','المشتقة']];
+function chips(it){return '<div class="tf">'+TF.map(function(t){var v=it.trends[t[0]],ok=it.side&&v===it.side;
+ return '<span class="'+(ok?'ok'+(it.side<0?' s':''):'no')+'">'+t[1]+(v>0?' ↑':v<0?' ↓':' —')+'</span>'}).join('')+'</div>'}
+function sizing(it){var b=parseFloat($('bal').value),r=parseFloat($('rk').value);if(!(b>0)||!(r>0)||!it.plan||!(it.plan.risk_pct>0))return '';
+ var risk=b*r/100,not=risk/(it.plan.risk_pct/100);
+ return '<div><small>مخاطرة ('+r+'%)</small><span class="n">$'+risk.toFixed(2)+'</span></div><div><small>حجم اسمي</small><span class="n">$'+not.toFixed(0)+'</span></div>'}
+function card(it){
+ var side=it.side>0?'buy':it.side<0?'sell':'',h='<div class="card '+(it.status==='full'?'full '+side:it.status==='near'?'near':'')+'">';
+ h+='<div class="top"><span class="sym">'+esc(it.name)+'</span><span class="px n">'+esc(it.symbol)+' · '+px(it.price)+'</span>';
+ if(it.status==='full')h+='<span class="tag '+side+'">توافق كامل · '+(it.side>0?'شراء':'بيع')+'</span>';
+ else if(it.status==='near')h+='<span class="tag wait">قريب 3/4 · '+(it.side>0?'شراء':'بيع')+'</span>';
+ else if(it.status==='partial')h+='<span class="tag">'+it.aligned+'/4 · '+(it.side>0?'شراء':'بيع')+'</span>';
+ else if(it.status==='wait')h+='<span class="tag">انتظار</span>';
+ else if(it.status==='invalid')h+='<span class="tag wait">الخطة لا تصح عند السعر الحالي</span>';
+ else h+='<span class="tag">'+esc(it.error||'خطأ')+'</span>';
+ if(it.plan)h+='<span class="tag">جودة الخطة: '+esc(it.plan.quality)+'</span>';
+ h+='</div>';
+ if(it.trends)h+=chips(it);
+ if(it.status==='wait')h+='<div class="mu">'+esc(it.note||'')+'</div>';
+ if(it.plan&&(it.status==='full'||it.status==='near')){var p=it.plan;
+  h+='<div class="pl"><div><small>دخول (السعر الحالي)</small><span class="n">'+px(p.entry)+'</span></div><div><small>وقف الخسارة</small><span class="n">'+px(p.sl)+'</span></div>'
+   +'<div><small>الهدف 1 · '+p.rr1.toFixed(1)+'R</small><span class="n">'+px(p.tp1)+'</span></div><div><small>الهدف 2 · '+p.rr2.toFixed(1)+'R</small><span class="n">'+px(p.tp2)+'</span></div>'
+   +'<div><small>بُعد الوقف</small><span class="n">'+p.risk_pct.toFixed(2)+'%</span></div>'+sizing(it)+'</div>';
+  if(p.limit)h+='<div class="mu" style="margin-top:6px">دخول بديل عند التراجع إلى '+esc(p.limit.kind)+' قرب '+px(p.limit.entry)+'</div>';
+  if(it.status==='near'&&it.missing)h+='<div class="warn">ناقص: '+it.missing.map(function(k){return k==='der'?'المشتقة':k}).join('، ')+'</div>';
+  (p.notes||[]).slice(0,2).forEach(function(n){h+='<div class="mu">• '+esc(n)+'</div>'})}
+ if(it.news)h+='<div class="warn">⚠ حدث أمريكي قريب: '+esc(it.news.title)+' '+(it.news.mins>=0?'بعد '+it.news.mins+' د':'قبل '+(-it.news.mins)+' د')+'. تتسع فروق الأسعار وقت الصدور.</div>';
+ return h+'</div>'}
+function render(){
+ if(!last)return;var only=$('onlyfull').checked,items=last.items.filter(function(i){return !only||i.status==='full'}),h='',full=last.items.filter(function(i){return i.status==='full'}).length,near=last.items.filter(function(i){return i.status==='near'}).length;
+ $('st').textContent='آخر فحص '+new Date(last.ts*1000).toLocaleTimeString('ar')+' · توافق كامل: '+full+' · قريب: '+near+' · من '+last.items.length+' أصل';
+ if(!items.length){$('out').innerHTML='<div class="card mu">لا توجد صفقات بتوافق كامل الآن. هذا طبيعي في أغلب الأوقات؛ انتظار الإعداد الكامل جزء من القاعدة.</div>';return}
+ $('out').innerHTML=items.map(card).join('')}
+function run(){
+ if(busy)return;busy=true;$('go').disabled=true;$('st').textContent='جارٍ الفحص… قد يستغرق دقيقة';
+ sv('hunt_syms',$('syms').value);sv('hunt_bal',$('bal').value);sv('hunt_rk',$('rk').value);
+ var q=$('syms').value.trim(),url='/api/hunt'+(q?'?symbols='+encodeURIComponent(q):'');
+ fetch(url,{headers:HDR}).then(function(r){return r.json()}).then(function(d){
+  if(d.error){$('st').textContent=d.error;return}last=d;render()
+ }).catch(function(){$('st').textContent='تعذر الاتصال بالخادم'}).then(function(){busy=false;$('go').disabled=false})}
+$('go').onclick=run;$('onlyfull').onchange=render;$('bal').oninput=function(){sv('hunt_bal',this.value);render()};$('rk').oninput=function(){sv('hunt_rk',this.value);render()};
+run();setInterval(run,300000);
+})();
+</script></body></html>"""
+
 CHART_HTML = r"""<!DOCTYPE html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -2455,6 +2991,8 @@ CHART_HTML = r"""<!DOCTYPE html>
     <div id="sigBox"><span id="sigLabel">-</span><div class="gauge" id="gauge"><i></i><i></i><i></i><i></i><i></i><b class="nd"></b></div></div>
     <button class="btn" id="layBtn">الطبقات ▾</button>
     <button class="btn" id="sideBtn">الأصول</button>
+    <a class="btn" id="hnBtn" href="/hunter">صيد</a>
+    <a class="btn" id="btBtn" href="/backtest">اختبار</a>
     <a class="btn" id="back" href="/dashboard">اللوحة</a>
   </div>
   <div id="layers">
@@ -2524,6 +3062,8 @@ st.mode=lsGet('chart_mode','clean')==='full'?'full':'clean';
 st.list=lsGet('chart_list',null);if(!st.list||!st.list.length)st.list=DEF_LIST.slice();
 if(st.list.indexOf(st.sym)<0)st.list.unshift(st.sym);
 $('back').href='/dashboard'+(token?'?token='+encodeURIComponent(token):'');
+$('btBtn').href='/backtest'+(token?'?token='+encodeURIComponent(token):'');
+$('hnBtn').href='/hunter'+(token?'?token='+encodeURIComponent(token):'');
 function showMsg(t){var m=$('msg');if(t){m.textContent=t;m.style.display='flex'}else m.style.display='none'}
 var toastT=null;
 function toast(t){var e=$('toast');if(!t){e.style.display='none';return}e.textContent=t;e.style.display='block';clearTimeout(toastT);toastT=setTimeout(function(){e.style.display='none'},4000)}
@@ -3444,6 +3984,60 @@ def api_last():
     return jsonify(clean(data))
 
 
+@app.route("/backtest")
+def backtest_page():
+    if not authorized():
+        return Response("Unauthorized", status=401)
+    return Response(BT_HTML, mimetype="text/html")
+
+
+@app.route("/api/backtest")
+def api_backtest():
+    if not authorized():
+        return jsonify({"error": "غير مصرح"}), 401
+    if rate_limited(client_ip(), limit=120, bucket="bt"):
+        return jsonify({"error": "عدد الطلبات كبير"}), 429
+    symbol = normalize_symbol(request.args.get("symbol", "GC=F"))
+    if not SYMBOL_RE.match(symbol):
+        return jsonify({"error": "رمز غير صالح"}), 400
+    try:
+        days = min(max(int(request.args.get("days", 300)), 60), 720)
+        stride = min(max(int(request.args.get("stride", 3)), 1), 8)
+    except ValueError:
+        return jsonify({"error": "قيم غير صالحة"}), 400
+    key = f"{symbol}|{days}|{stride}"
+    job = BT_JOBS.get(key)
+    if job and job["state"] == "running":
+        return jsonify(job)
+    if job and job["state"] == "done" and time.time() - job["ts"] < 6 * 3600:
+        return jsonify(job)
+    if any(j["state"] == "running" for j in BT_JOBS.values()):
+        return jsonify({"state": "busy", "error": "اختبار آخر يعمل الآن، انتظر حتى ينتهي ثم أعد المحاولة."})
+    job = BT_JOBS[key] = {"state": "running", "done": 0, "total": 0, "ts": time.time()}
+    threading.Thread(target=run_backtest, args=(symbol, days, stride, key), daemon=True).start()
+    return jsonify(job)
+
+
+@app.route("/hunter")
+def hunter_page():
+    if not authorized():
+        return Response("Unauthorized", status=401)
+    return Response(HUNT_HTML, mimetype="text/html")
+
+
+@app.route("/api/hunt")
+def api_hunt():
+    if not authorized():
+        return jsonify({"error": "غير مصرح"}), 401
+    if rate_limited(client_ip(), limit=20, bucket="hunt"):
+        return jsonify({"error": "عدد الطلبات كبير"}), 429
+    raw = request.args.get("symbols")
+    syms = hunt_symbols(raw) if raw else hunt_symbols()
+    if not syms:
+        return jsonify({"error": "لا رموز صالحة"}), 400
+    return jsonify(clean({"ts": time.time(), "items": hunt_all(syms)}))
+
+
 @app.route("/chart")
 def chart_page():
     if not authorized():
@@ -3592,6 +4186,7 @@ def main():
     threading.Thread(target=tracker_loop, daemon=True).start()
     threading.Thread(target=scanner_loop, daemon=True).start()
     threading.Thread(target=deriv_loop, daemon=True).start()
+    threading.Thread(target=hunt_loop, daemon=True).start()
     if CALENDAR_ENABLED:
         threading.Thread(target=calendar_loop, daemon=True).start()
     run_flask()
