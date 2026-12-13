@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v5.9.1 (web)
+Quant Trading Bot v6.0 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -1808,6 +1808,8 @@ ALERT_HINTS = {
     "ob_bull": "السعر عاد إلى آخر شمعة هابطة سبقت اندفاعاً صاعداً. منطقة قد يتفاعل عندها السعر.",
     "ob_bear": "السعر عاد إلى آخر شمعة صاعدة سبقت اندفاعاً هابطاً. منطقة قد يتفاعل عندها السعر.",
     "hunt_full": "اجتمعت إشارات 1h و4h و1d والمشتقة في جهة واحدة مع خطة بجودة جيدة. هذا شرطك للدخول وأفضل ما أظهره الاختبار الرجعي، وليس ضماناً؛ راجع الخبر القادم والخطة قبل أي قرار.",
+    "flow_8k": "إفصاح رسمي جديد لشركة تتابعها. افتح الرابط في صفحة «كبار» واقرأ نوع الحدث؛ التنبيه ليس إشارة اتجاه.",
+    "flow_whale": "صفقة ضخمة واحدة على المنصة. لا تدل بمفردها على اتجاه قادم، فقد تكون تحوطاً أو أمراً مجزّأ.",
     "quant_buy": "الاتجاه والزخم يميلان للشراء بقوة، لكن هذه الدرجة لا تراعي الأخبار. افتح التحليل قبل أي قرار.",
     "quant_sell": "الاتجاه والزخم يميلان للبيع بقوة، لكن هذه الدرجة لا تراعي الأخبار. افتح التحليل قبل أي قرار.",
 }
@@ -2869,6 +2871,288 @@ run();setInterval(run,300000);
 })();
 </script></body></html>"""
 
+# ==========================================
+# تحركات الكبار (/flow): بنوك مركزية وكبرى، صفقات ضخمة على الكريبتو، إفصاحات SEC للشركات
+# معلومات فقط: لا تدخل في إشارات البوت ولا في جودة الخطة (لم تُختبر رجعياً)
+# ==========================================
+FLOW_TTL = 180
+SEC_UA = os.environ.get("SEC_USER_AGENT", "QuantTradingBot personal-research admin@example.com")
+FLOW_CENTRAL = [("الفيدرالي الأمريكي", "https://www.federalreserve.gov/feeds/press_all.xml"),
+                ("البنك المركزي الأوروبي", "https://www.ecb.europa.eu/rss/press.xml"),
+                ("بنك اليابان", "https://www.boj.or.jp/en/rss/whatsnew.xml")]
+FLOW_BANK_Q = '("JPMorgan" OR "Goldman Sachs" OR "BlackRock" OR "Morgan Stanley" OR "Citigroup" OR "Bank of America") (stocks OR markets OR forecast OR rates OR outlook)'
+FLOW_MACRO_Q = '("Federal Reserve" OR ECB OR "Bank of Japan" OR "Bank of England") (rates OR inflation OR policy OR intervention)'
+FLOW_WHALE_MIN = {"BTC": 1_000_000, "ETH": 500_000, "SOL": 250_000, "XRP": 250_000, "BNB": 250_000}
+FLOW_ALERT_USD = 5_000_000
+SEC_ITEMS = {"1.01": "اتفاقية جوهرية", "1.05": "حادث أمن سيبراني", "2.01": "استحواذ أو بيع أصول", "2.02": "نتائج مالية",
+             "2.05": "إعادة هيكلة", "3.02": "إصدار أسهم", "5.02": "تغيير في الإدارة العليا", "5.07": "تصويت المساهمين",
+             "7.01": "إفصاح Reg FD", "8.01": "حدث آخر", "9.01": "مرفقات"}
+_flow_seen, _flow_primed = set(), [False]
+_sec_map = {"ts": 0, "d": {}}
+FLOW_DIAG = {}
+
+
+def _feed_items(content, limit=8):
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError:
+        return []
+    out = []
+    for el in root.iter():
+        if el.tag.split("}")[-1] not in ("item", "entry"):
+            continue
+        g = {c.tag.split("}")[-1]: (c.text or "").strip() for c in el}
+        title = g.get("title")
+        if not title:
+            continue
+        link = g.get("link") or next((c.get("href") for c in el if c.tag.split("}")[-1] == "link" and c.get("href")), "")
+        ts = None
+        raw = g.get("pubDate") or g.get("date") or g.get("updated") or g.get("published")
+        if raw:
+            ts = _ts_rfc822(raw)
+            if ts is None:
+                try:
+                    ts = datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    ts = None
+        out.append({"title": title, "link": link, "ts": ts})
+    out.sort(key=lambda x: -(x["ts"] or 0))
+    return out[:limit]
+
+
+def flow_central():
+    out, ok = [], 0
+    for name, url in FLOW_CENTRAL:
+        r = http_get(url, timeout=10)
+        items = _feed_items(r.content, 5) if r is not None else []
+        FLOW_DIAG[name] = "ok" if items else "failed"
+        ok += bool(items)
+        for it in items:
+            it["source"] = name
+            out.append(it)
+    out.sort(key=lambda x: -(x["ts"] or 0))
+    return out[:12]
+
+
+def flow_news(query, limit=8):
+    items = news_google(query, limit * 2)
+    out = _prepare_news(items, limit, set())
+    FLOW_DIAG["news:" + query[:12]] = "ok" if out else "failed"
+    return out
+
+
+def _whale_binance(coin):
+    for host in BINANCE_SPOT_HOSTS:
+        r = http_get(f"{host}/api/v3/aggTrades", {"symbol": coin + "USDT", "limit": 1000}, timeout=8)
+        if r is None:
+            continue
+        try:
+            rows = r.json()
+        except ValueError:
+            continue
+        if isinstance(rows, list) and rows:
+            # m=True: المشتري هو صانع السوق، أي أن المبادر بائع
+            return [{"ts": x["T"] / 1000, "usd": float(x["p"]) * float(x["q"]), "side": -1 if x["m"] else 1} for x in rows], "Binance"
+    return None, None
+
+
+def _whale_hyperliquid(coin):
+    try:
+        r = requests.post("https://api.hyperliquid.xyz/info", json={"type": "recentTrades", "coin": coin},
+                          headers=HEADERS, timeout=8)
+        rows = r.json() if r.status_code == 200 else None
+    except (requests.RequestException, ValueError):
+        return None, None
+    if isinstance(rows, list) and rows:
+        return [{"ts": x["time"] / 1000, "usd": float(x["px"]) * float(x["sz"]),
+                 "side": 1 if x["side"] == "B" else -1} for x in rows], "Hyperliquid"
+    return None, None
+
+
+def flow_whales():
+    out = []
+    for coin, floor in FLOW_WHALE_MIN.items():
+        trades, src = _whale_binance(coin)
+        if trades is None:
+            trades, src = _whale_hyperliquid(coin)
+        FLOW_DIAG["whale:" + coin] = "ok" if trades else "failed"
+        if not trades:
+            continue
+        big = [t for t in trades if t["usd"] >= floor]
+        buys, sells = [t for t in big if t["side"] > 0], [t for t in big if t["side"] < 0]
+        span = max(1.0, (max(t["ts"] for t in trades) - min(t["ts"] for t in trades)) / 60)
+        top = max(big, key=lambda t: t["usd"]) if big else None
+        out.append({"coin": coin, "source": src, "window_min": round(span, 1), "floor": floor, "n": len(trades),
+                    "buy_n": len(buys), "sell_n": len(sells), "buy_usd": sum(t["usd"] for t in buys),
+                    "sell_usd": sum(t["usd"] for t in sells),
+                    "top": ({"usd": top["usd"], "side": top["side"], "age_min": round((time.time() - top["ts"]) / 60, 1)} if top else None)})
+    return out
+
+
+def _sec_cik(ticker):
+    now = time.time()
+    if now - _sec_map["ts"] > 12 * 3600 or not _sec_map["d"]:
+        try:
+            r = requests.get("https://www.sec.gov/files/company_tickers.json", headers={"User-Agent": SEC_UA}, timeout=15)
+            if r.status_code == 200:
+                _sec_map["d"] = {v["ticker"].upper(): int(v["cik_str"]) for v in r.json().values()}
+                _sec_map["ts"] = now
+        except (requests.RequestException, ValueError, KeyError):
+            pass
+    return _sec_map["d"].get(ticker.upper())
+
+
+def flow_filings(tickers, days=3):
+    out = []
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    for tk in tickers:
+        cik = _sec_cik(tk)
+        if not cik:
+            FLOW_DIAG["sec:" + tk] = "failed"
+            continue
+        try:
+            r = requests.get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json", headers={"User-Agent": SEC_UA}, timeout=12)
+            rec = r.json()["filings"]["recent"] if r.status_code == 200 else None
+        except (requests.RequestException, ValueError, KeyError):
+            rec = None
+        FLOW_DIAG["sec:" + tk] = "ok" if rec else "failed"
+        if not rec:
+            continue
+        for i, form in enumerate(rec["form"]):
+            if form not in ("8-K", "4") or rec["filingDate"][i] < cutoff:
+                continue
+            acc = rec["accessionNumber"][i]
+            itm = rec.get("items") or []
+            raw_items = itm[i] if i < len(itm) else ""
+            items = [SEC_ITEMS.get(c.strip(), c.strip()) for c in (raw_items or "").split(",") if c.strip()]
+            out.append({"symbol": tk.upper(), "form": form, "date": rec["filingDate"][i], "acc": acc, "items": items,
+                        "link": f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc.replace('-', '')}/{rec['primaryDocument'][i]}"})
+        time.sleep(0.2)  # SEC تطلب ألا تتجاوز 10 طلبات في الثانية
+    out.sort(key=lambda x: (x["date"], x["form"]), reverse=True)
+    return out[:30]
+
+
+def flow_stock_tickers():
+    return [s for s in hunt_symbols() if re.fullmatch(r"[A-Z]{1,5}", s)]
+
+
+def flow_all():
+    hit = cache_get("flow_all", FLOW_TTL)
+    if hit is not None:
+        return hit
+    FLOW_DIAG.clear()
+    res = {"ts": time.time(), "central": flow_central(), "banks": flow_news(FLOW_BANK_Q), "macro": flow_news(FLOW_MACRO_Q),
+           "whales": flow_whales(), "filings": flow_filings(flow_stock_tickers())}
+    res["diag"] = {"failed": sorted(k for k, v in FLOW_DIAG.items() if v == "failed")}
+    return cache_set("flow_all", res)
+
+
+def flow_loop():
+    # تنبيه عند إفصاح 8-K جديد لسهم تتابعه، أو صفقة ضخمة واحدة (>= FLOW_ALERT_USD). المرة الأولى تُسجَّل صامتة لتجنب الفيض.
+    time.sleep(120)
+    while True:
+        try:
+            _flow_seen_new = []
+            for f in flow_filings(flow_stock_tickers(), days=2):
+                if f["form"] == "8-K" and f["acc"] not in _flow_seen:
+                    _flow_seen.add(f["acc"])
+                    _flow_seen_new.append(f)
+            for w in flow_whales():
+                t = w["top"]
+                key = f"w{w['coin']}{int(time.time() // 600)}"
+                if t and t["usd"] >= FLOW_ALERT_USD and t["age_min"] <= 10 and key not in _flow_seen:
+                    _flow_seen.add(key)
+                    _flow_seen_new.append({"whale": w})
+            if _flow_primed[0]:
+                for f in _flow_seen_new:
+                    if "whale" in f:
+                        w = f["whale"]
+                        text = f"صفقة ضخمة {'شراء' if w['top']['side'] > 0 else 'بيع'} بقيمة {w['top']['usd'] / 1e6:.1f} مليون دولار على {w['source']}"
+                        alert = save_alert(w["coin"] + "-USD", "-", "flow_whale", 0, 0.0, "", text)
+                    else:
+                        what = "، ".join(f["items"][:2]) or "إفصاح جديد"
+                        text = f"إفصاح 8-K جديد من {f['symbol']}: {what}"
+                        alert = save_alert(f["symbol"], "-", "flow_8k", 0, 0.0, "", text)
+                    if alert:
+                        broadcast_alert(alert)
+                        notify(f"📌 {text}")
+            _flow_primed[0] = True
+            if len(_flow_seen) > 2000:
+                _flow_seen.clear()
+        except Exception:
+            logger.exception("flow loop failed")
+        time.sleep(600)
+
+
+FLOW_HTML = r"""<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>تحركات الكبار</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0b1317;--panel:#101b21;--raise:#16252d;--hair:#223540;--bone:#eae4d6;--mute:#8a9ba3;--buy:#38d9a9;--sell:#ff6f59;--wait:#d4b36a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--bone);font-family:"IBM Plex Sans Arabic",Tahoma,sans-serif;line-height:1.8}
+main{max-width:980px;margin:0 auto;padding:18px 16px 60px}
+h1{font-size:20px;margin:0 0 4px}.sub{color:var(--mute);font-size:13px;margin-bottom:14px}
+h2{font-size:15px;margin:22px 0 8px;font-weight:600}
+.bar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+button,a.b{background:var(--bone);color:var(--bg);border:0;border-radius:6px;padding:7px 16px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
+button:disabled{opacity:.5}
+#st{color:var(--mute);font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px}
+.box{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:10px 12px;font-size:13px}
+.box b{font-size:15px}
+.n{font-variant-numeric:tabular-nums;direction:ltr;unicode-bidi:isolate}
+.up{color:var(--buy)}.dn{color:var(--sell)}.mu{color:var(--mute)}
+.bal{height:6px;border-radius:3px;background:var(--sell);overflow:hidden;margin:6px 0}
+.bal i{display:block;height:100%;background:var(--buy)}
+.row{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:8px 12px;margin-top:6px;font-size:13px}
+.row a{color:var(--bone);text-decoration:none}.row a:hover{text-decoration:underline}
+.tag{font-size:11px;border:1px solid var(--hair);border-radius:4px;padding:0 7px;color:var(--mute);margin-inline-end:6px}
+.tag.k{color:var(--wait);border-color:var(--wait)}
+.warn{color:var(--wait);font-size:13px;margin-top:8px}
+.note{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px 14px;margin-top:18px;font-size:13px;color:var(--mute)}
+.note b{color:var(--bone);font-weight:500}
+</style></head><body><main>
+<h1>تحركات الكبار</h1>
+<div class="sub">بنوك مركزية وكبرى، صفقات ضخمة على الكريبتو، وإفصاحات الشركات الأمريكية. معلومات للاطلاع فقط، لا تغيّر إشارات البوت ولا جودة خطته.</div>
+<div class="bar"><button id="go">حدّث</button><a class="b" id="hunt" href="/hunter" style="background:transparent;color:var(--bone);border:1px solid var(--hair)">الصيد</a><span id="st"></span></div>
+<div id="out"></div>
+<div class="note"><b>كيف تقرأ الصفحة</b><br>
+<b>الصفقات الضخمة:</b> تُحسب من آخر نحو ألف صفقة على المنصة، ولا تتجاوز بضع دقائق. الأخضر شراء مبادر والأحمر بيع مبادر. لا تدل على اتجاه السعر القادم، فقد يكون الطرف الآخر أضخم، وقد تكون تحوطاً أو تنفيذ أمر مجزّأ.<br>
+<b>إفصاحات SEC:</b> 8-K هي إفصاحات الأحداث الجوهرية (نتائج، استحواذ، تغيير إدارة). Form 4 هي صفقات كبار المسؤولين في أسهم شركاتهم؛ افتح الرابط لتعرف إن كانت شراء أو بيعاً. وهي للأسهم التي في قائمة الصيد فقط.<br>
+<b>غير متاح مجاناً:</b> حركة الأموال بين المحافظ والمنصات على السلسلة (مثل Whale Alert) وملكية الصناديق الفورية؛ هذه تحتاج خدمات مدفوعة. وملفات 13F للمؤسسات تصدر فصلياً بتأخير يصل 45 يوماً فلم أضفها.</div>
+</main>
+<script>
+(function(){
+var $=function(i){return document.getElementById(i)},token=new URLSearchParams(location.search).get('token')||'',HDR={'X-Token':token},busy=false;
+$('hunt').href='/hunter'+(token?'?token='+encodeURIComponent(token):'');
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function usd(v){return v>=1e6?'$'+(v/1e6).toFixed(1)+'M':'$'+Math.round(v/1e3)+'K'}
+function ago(ts){if(!ts)return '';var h=(Date.now()/1000-ts)/3600;return h<1?Math.max(1,Math.round(h*60))+' د':h<48?Math.round(h)+' س':Math.round(h/24)+' يوم'}
+function safe(u){return /^https?:\/\//.test(u||'')?u:'#'}
+function news(a){return a.length?a.map(function(x){return '<div class="row">'+(x.source?'<span class="tag">'+esc(x.source)+'</span>':'')+(x.link?'<a href="'+esc(safe(x.link))+'" target="_blank" rel="noopener">'+esc(x.title)+'</a>':esc(x.title))+' <span class="mu">'+(x.age_h!=null?(x.age_h<1?'الآن':Math.round(x.age_h)+' س'):ago(x.ts))+'</span></div>'}).join(''):'<div class="row mu">لا بيانات الآن.</div>'}
+function whales(a){if(!a.length)return '<div class="row mu">تعذر جلب الصفقات من المنصات.</div>';
+ return '<div class="grid">'+a.map(function(w){var tot=w.buy_usd+w.sell_usd,pc=tot?w.buy_usd/tot*100:50,net=w.buy_usd-w.sell_usd;
+ return '<div class="box"><b>'+esc(w.coin)+'</b> <span class="mu">آخر '+Math.round(w.window_min)+' د · '+esc(w.source)+'</span>'
+ +'<div class="bal"><i style="width:'+pc.toFixed(0)+'%"></i></div>'
+ +'<div class="up"><span class="n">'+w.buy_n+'</span> صفقة شراء · <span class="n">'+usd(w.buy_usd)+'</span></div><div class="dn"><span class="n">'+w.sell_n+'</span> صفقة بيع · <span class="n">'+usd(w.sell_usd)+'</span></div>'
+ +'<div class="mu">الصافي <span class="n '+(net>=0?'up':'dn')+'">'+(net>=0?'+':'-')+usd(Math.abs(net))+'</span> · الحد الأدنى <span class="n">'+usd(w.floor)+'</span></div>'
+ +(w.top?'<div class="mu">أكبرها <span class="n">'+usd(w.top.usd)+'</span> '+(w.top.side>0?'شراء':'بيع')+' قبل <span class="n">'+Math.max(1,Math.round(w.top.age_min))+'</span> د</div>':'')+'</div>'}).join('')+'</div>'}
+function fil(a){return a.length?a.map(function(f){return '<div class="row"><span class="tag k">'+esc(f.symbol)+'</span><span class="tag">'+esc(f.form==='4'?'Form 4':'8-K')+'</span><a href="'+esc(safe(f.link))+'" target="_blank" rel="noopener">'+esc(f.items.length?f.items.join('، '):(f.form==='4'?'صفقة مسؤول في أسهم شركته':'إفصاح'))+'</a> <span class="mu n">'+esc(f.date)+'</span></div>'}).join(''):'<div class="row mu">لا إفصاحات خلال 3 أيام لأسهم قائمتك (أو تعذر الجلب).</div>'}
+function render(d){
+ var h='<h2>صفقات ضخمة على الكريبتو</h2>'+whales(d.whales)+'<h2>إفصاحات الشركات (SEC)</h2>'+fil(d.filings)
+  +'<h2>البنوك المركزية</h2>'+news(d.central)+'<h2>أخبار البنوك الكبرى</h2>'+news(d.banks)+'<h2>سياسة نقدية وتدخل</h2>'+news(d.macro);
+ if(d.diag&&d.diag.failed.length)h+='<div class="warn">تعذر جلب: '+d.diag.failed.map(function(x){return esc(x.replace('sec:','SEC ').replace('whale:','صفقات ').replace(/^news:.*/,'أخبار Google'))}).join('، ')+' (قد تحجب المنصة أو الموقع طلبات الخادم)</div>';
+ $('out').innerHTML=h;$('st').textContent='آخر تحديث '+new Date(d.ts*1000).toLocaleTimeString('ar')}
+function run(){if(busy)return;busy=true;$('go').disabled=true;$('st').textContent='جارٍ الجلب…';
+ fetch('/api/flow',{headers:HDR}).then(function(r){return r.json()}).then(function(d){if(d.error){$('st').textContent=d.error;return}render(d)})
+ .catch(function(){$('st').textContent='تعذر الاتصال بالخادم'}).then(function(){busy=false;$('go').disabled=false})}
+$('go').onclick=run;run();setInterval(run,240000);
+})();
+</script></body></html>"""
+
 CHART_HTML = r"""<!DOCTYPE html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -2998,6 +3282,7 @@ CHART_HTML = r"""<!DOCTYPE html>
     <div id="sigBox"><span id="sigLabel">-</span><div class="gauge" id="gauge"><i></i><i></i><i></i><i></i><i></i><b class="nd"></b></div></div>
     <button class="btn" id="layBtn">الطبقات ▾</button>
     <button class="btn" id="sideBtn">الأصول</button>
+    <a class="btn" id="flBtn" href="/flow">كبار</a>
     <a class="btn" id="hnBtn" href="/hunter">صيد</a>
     <a class="btn" id="btBtn" href="/backtest">اختبار</a>
     <a class="btn" id="back" href="/dashboard">اللوحة</a>
@@ -3071,6 +3356,7 @@ if(st.list.indexOf(st.sym)<0)st.list.unshift(st.sym);
 $('back').href='/dashboard'+(token?'?token='+encodeURIComponent(token):'');
 $('btBtn').href='/backtest'+(token?'?token='+encodeURIComponent(token):'');
 $('hnBtn').href='/hunter'+(token?'?token='+encodeURIComponent(token):'');
+$('flBtn').href='/flow'+(token?'?token='+encodeURIComponent(token):'');
 function showMsg(t){var m=$('msg');if(t){m.textContent=t;m.style.display='flex'}else m.style.display='none'}
 var toastT=null;
 function toast(t){var e=$('toast');if(!t){e.style.display='none';return}e.textContent=t;e.style.display='block';clearTimeout(toastT);toastT=setTimeout(function(){e.style.display='none'},4000)}
@@ -4045,6 +4331,26 @@ def api_hunt():
     return jsonify(clean({"ts": time.time(), "items": hunt_all(syms)}))
 
 
+@app.route("/flow")
+def flow_page():
+    if not authorized():
+        return Response("Unauthorized", status=401)
+    return Response(FLOW_HTML, mimetype="text/html")
+
+
+@app.route("/api/flow")
+def api_flow():
+    if not authorized():
+        return jsonify({"error": "غير مصرح"}), 401
+    if rate_limited(client_ip(), limit=12, bucket="flow"):
+        return jsonify({"error": "عدد الطلبات كبير"}), 429
+    try:
+        return jsonify(clean(flow_all()))
+    except Exception:
+        logger.exception("flow failed")
+        return jsonify({"error": "فشل جلب البيانات"}), 502
+
+
 @app.route("/chart")
 def chart_page():
     if not authorized():
@@ -4194,6 +4500,7 @@ def main():
     threading.Thread(target=scanner_loop, daemon=True).start()
     threading.Thread(target=deriv_loop, daemon=True).start()
     threading.Thread(target=hunt_loop, daemon=True).start()
+    threading.Thread(target=flow_loop, daemon=True).start()
     if CALENDAR_ENABLED:
         threading.Thread(target=calendar_loop, daemon=True).start()
     run_flask()
