@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.1.1 (web)
+Quant Trading Bot v6.2 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -2345,6 +2345,8 @@ BT_VARIANTS = [
     ("tf3", "+ توافق 1h و4h و1d"),
     ("full", "+ المشتقات تدعم الاتجاه"),
     ("good", "+ جودة الخطة «جيدة»"),
+    ("follow", "قاعدتك: اتجاه 1d + السعر مع افتتاح اليوم"),
+    ("follow_turn", "قاعدتك عند لحظة العبور فقط"),
 ]
 
 
@@ -2478,6 +2480,7 @@ def run_backtest(symbol, days, stride, key):
             n = len(df)
             o, h, l, c = (df[k].values.astype(float) for k in ("open", "high", "low", "close"))
             t1, t4, td, dv = _bt_trend(df["close"]).values, _bt_htf(df, "4h"), _bt_htf(df, "1D"), _bt_deriv(df["close"])
+            dopen = df["open"].groupby(df.index.normalize()).transform("first").values.astype(float)  # افتتاح اليوم (بتوقيت فهرس البيانات)
             idxs = list(range(BT_WARM, n - 2, stride))
             job["total"] = len(idxs)
             plans = {}
@@ -2496,6 +2499,14 @@ def run_backtest(symbol, days, stride, key):
                     return False
                 if name == "all":
                     return True
+                if name in ("follow", "follow_turn"):
+                    # قاعدة المستخدم: الاتجاه اليومي مع الخطة، والسعر على جهة الصفقة من افتتاح اليوم (بيع: تحته). العبور: لم يكن كذلك قبل «stride» شموع
+                    if td[i] != s:
+                        return False
+                    on = (lambda k: c[k] > dopen[k]) if s > 0 else (lambda k: c[k] < dopen[k])
+                    if not on(i):
+                        return False
+                    return name == "follow" or (i - stride >= 0 and not on(i - stride))
                 if not (t1[i] == s and t4[i] == s):
                     return False
                 if name == "tf2":
