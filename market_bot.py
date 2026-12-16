@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.2 (web)
+Quant Trading Bot v6.2.1 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -2587,7 +2587,8 @@ svg{display:block;width:120px;height:26px}
 <div class="bar">
   <label>الرمز <select id="sym">
     <option value="GC=F">الذهب GC=F</option><option value="EURUSD=X">EUR/USD</option><option value="GBPUSD=X">GBP/USD</option>
-    <option value="USDJPY=X">USD/JPY</option><option value="BTC-USD">BTC</option><option value="ETH-USD">ETH</option><option value="XRP-USD">XRP</option></select></label>
+    <option value="USDJPY=X">USD/JPY</option><option value="BTC-USD">BTC</option><option value="ETH-USD">ETH</option><option value="XRP-USD">XRP</option>
+    <option value="SI=F">الفضة SI=F</option><option value="SOL-USD">SOL</option><option value="AUDUSD=X">AUD/USD</option><option value="USDCAD=X">USD/CAD</option><option value="NVDA">NVDA</option><option value="AAPL">AAPL</option><option value="TSLA">TSLA</option><option value="^GSPC">S&amp;P 500</option></select></label>
   <label>المدة (يوم) <input id="days" value="300" inputmode="numeric"></label>
   <label>كل <input id="stride" value="3" inputmode="numeric" style="width:50px"> شموع</label>
   <button id="run">ابدأ الاختبار</button><a class="b" id="back" href="/chart">الشارت</a>
