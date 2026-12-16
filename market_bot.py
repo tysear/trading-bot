@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.0 (web)
+Quant Trading Bot v6.1 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -35,6 +35,7 @@ from contextlib import closing
 import zlib
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from html import unescape as _html_unescape
 from urllib.parse import urlparse
 
 import numpy as np
@@ -3153,6 +3154,251 @@ $('go').onclick=run;run();setInterval(run,240000);
 })();
 </script></body></html>"""
 
+# ==========================================
+# صفحة الأخبار الاقتصادية: الأرقام الصادرة مقابل التوقعات (v6.1). معلوماتية فقط ولا تغيّر الإشارات
+# ==========================================
+NEWS_CHANNEL = re.sub(r"[^A-Za-z0-9_]", "", os.environ.get("NEWS_CHANNEL", "ForexBreakingNews")) or "ForexBreakingNews"
+NEWS_TTL = 60
+NEWS_DIAG = {}
+_NEWS_CCY = [  # كلمات النتيجة في القناة -> العملة
+    ("الدولار", "USD"), ("الاسترليني", "GBP"), ("الجنيه", "GBP"), ("اليورو", "EUR"), ("الين", "JPY"),
+    ("الاسترالي", "AUD"), ("الأسترالي", "AUD"), ("الكندي", "CAD"), ("النيوزيلندي", "NZD"), ("الفرنك", "CHF"),
+]
+_NEWS_COUNTRY = [
+    ("أمريكا", "USD"), ("الولايات المتحدة", "USD"), ("بريطانيا", "GBP"), ("المملكة المتحدة", "GBP"),
+    ("منطقة اليورو", "EUR"), ("ألمانيا", "EUR"), ("فرنسا", "EUR"), ("إيطاليا", "EUR"), ("اليابان", "JPY"),
+    ("أستراليا", "AUD"), ("استراليا", "AUD"), ("كندا", "CAD"), ("نيوزيلندا", "NZD"), ("سويسرا", "CHF"), ("الصين", "CNY"),
+]
+_LOWER_BETTER = ("البطالة", "إعانة", "اعانة", "طلبات", "التضخم السلبي")
+# الأصول المتأثرة بإشارة الدولار: -1 يعني أنها تتحرك عكس الدولار، +1 معه
+NEWS_ASSETS = [("الذهب", -1, "قوي"), ("EUR/USD", -1, "قوي"), ("GBP/USD", -1, "قوي"), ("AUD/USD", -1, "قوي"),
+               ("USD/JPY", 1, "قوي"), ("USD/CAD", 1, "قوي"), ("البيتكوين والعملات الرقمية", -1, "أضعف")]
+
+
+def _news_text(html_chunk):
+    t = re.sub(r"<br\s*/?>", "\n", html_chunk, flags=re.I)
+    t = re.sub(r"<[^>]+>", "", t)
+    return _html_unescape(t)
+
+
+def _news_val(s):
+    s = re.sub(r"[^\w\.\-%+KMBkmb/ ]", " ", s or "", flags=re.U).strip()
+    s = re.sub(r"\s+", " ", s)
+    return s[:24]
+
+
+def _news_ccy(text, table, default=""):
+    for k, c in table:
+        if k in text:
+            return c
+    return default
+
+
+def _news_num(v):
+    m = re.search(r"-?\d+(?:\.\d+)?", str(v or "").replace(",", ""))
+    if not m:
+        return None
+    x = float(m.group(0))
+    mult = re.search(r"\d\s*([KMBkmb])\b", str(v))
+    return x * {"k": 1e3, "m": 1e6, "b": 1e9}.get(mult.group(1).lower(), 1) if mult else x
+
+
+def parse_news_post(text, ts):
+    """منشور «صدر الآن» -> سجل منظم، أو None إن لم يكن رقماً اقتصادياً."""
+    if "السابق" not in text or "الحالي" not in text:
+        return None
+
+    def field(name):
+        m = re.search(name + r"\s*[:：]\s*([^\n]*)", text)
+        return _news_val(m.group(1)) if m else ""
+    prev, fc, act = field("السابق"), field("التقدير"), field("الحالي")
+    if not act:
+        return None
+    lines = [re.sub(r"^[^\w]+|[^\w%)]+$", "", ln.strip(), flags=re.U) for ln in text.split("\n")]
+    lines = [ln for ln in lines if ln]
+    country, name = "", ""
+    for i, ln in enumerate(lines):
+        if _news_ccy(ln, _NEWS_COUNTRY) and len(ln) < 40:
+            country = _news_ccy(ln, _NEWS_COUNTRY)
+            for nx in lines[i + 1:i + 3]:
+                if not re.match(r"(السابق|التقدير|الحالي|النتيجة)", nx):
+                    name = nx[:80]
+                    break
+            break
+    if not name:
+        return None
+    m = re.search(r"النتيجة\s*[:：]\s*([^\n]*)", text)
+    verdict = (m.group(1).strip() if m else "")
+    ccy = _news_ccy(verdict, _NEWS_CCY, country)
+    sign = 1 if "إيجابي" in verdict or "ايجابي" in verdict else -1 if "سلبي" in verdict else 0
+    src = "channel"
+    a, f = _news_num(act), _news_num(fc)
+    lower_better = any(k in name for k in _LOWER_BETTER)
+    if sign == 0 and a is not None and f is not None and a != f:
+        sign = (1 if a > f else -1) * (-1 if lower_better else 1)
+        src = "computed"
+    diff = None if a is None or f is None else a - f
+    size = ""
+    if diff is not None and diff != 0:
+        if "%" in act:
+            size = "كبيرة" if abs(diff) >= 0.3 else "متوسطة" if abs(diff) >= 0.1 else "صغيرة"
+        else:
+            rel = abs(diff) / max(abs(f), 1e-9)
+            size = "كبيرة" if rel >= 0.04 else "متوسطة" if rel >= 0.015 else "صغيرة"
+    return {"ts": ts, "country": country, "ccy": ccy or country, "name": name, "prev": prev, "fc": fc, "act": act,
+            "diff": None if diff is None else round(diff, 3), "size": size, "sign": sign, "verdict": verdict[:60], "src": src}
+
+
+def news_channel():
+    r = http_get(f"https://t.me/s/{NEWS_CHANNEL}", timeout=15)
+    if r is None:
+        NEWS_DIAG["channel"] = "failed"
+        return []
+    out = []
+    for blk in r.text.split("tgme_widget_message_wrap")[1:]:
+        m = re.search(r'tgme_widget_message_text[^>]*>(.*?)</div>', blk, re.S)
+        t = re.search(r'<time[^>]*datetime="([^"]+)"', blk)
+        if not m or not t:
+            continue
+        try:
+            ts = datetime.fromisoformat(t.group(1).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        rec = parse_news_post(_news_text(m.group(1)), ts)
+        if rec and time.time() - ts <= 72 * 3600:
+            out.append(rec)
+    NEWS_DIAG["channel"] = "ok" if out else "empty"
+    return sorted(out, key=lambda x: -x["ts"])
+
+
+def news_calendar_released():
+    """احتياط: أرقام صدرت في التقويم (إن وفّر المصدر الرقم الفعلي)."""
+    refresh_calendar()
+    now = time.time()
+    with _cal_lock:
+        evs = [e for e in _cal["events"] if e["actual"] and -72 * 3600 <= e["ts"] - now <= 0]
+    out = []
+    for e in evs:
+        a, f = _news_num(e["actual"]), _news_num(e["forecast"])
+        lower_better = bool(re.search(r"unemployment|jobless|claims", e["title"], re.I))
+        sign = 0 if a is None or f is None or a == f else (1 if a > f else -1) * (-1 if lower_better else 1)
+        diff = None if a is None or f is None else round(a - f, 3)
+        out.append({"ts": e["ts"], "country": e["country"], "ccy": e["country"], "name": e["title_ar"], "prev": e["previous"],
+                    "fc": e["forecast"], "act": e["actual"], "diff": diff, "size": "", "sign": sign, "verdict": "", "src": "calendar"})
+    return sorted(out, key=lambda x: -x["ts"])
+
+
+def news_upcoming():
+    return [{"ts": e["ts"], "country": e["country"], "name": e["title_ar"], "fc": e["forecast"], "prev": e["previous"]}
+            for e in upcoming_events(36, 8) if not e["actual"] and e["ts"] > time.time() - 300]
+
+
+def news_all():
+    hit = cache_get("news_all", NEWS_TTL)
+    if hit is not None:
+        return hit
+    NEWS_DIAG.clear()
+    released = news_channel()
+    used = "channel"
+    if not released:
+        try:
+            released = news_calendar_released()
+        except Exception:
+            logger.exception("news calendar fallback failed")
+            released = []
+        used = "calendar" if released else "none"
+        NEWS_DIAG["fallback"] = used
+    usd_recent = [x for x in released if x["ccy"] == "USD" and time.time() - x["ts"] <= 24 * 3600]
+    net = sum(x["sign"] for x in usd_recent)
+    n_known = sum(1 for x in usd_recent if x["sign"] != 0)
+    lean = 0 if not n_known or net == 0 else (1 if net > 0 else -1)
+    assets = [{"name": n, "dir": 0 if lean == 0 else lean * d, "note": note} for n, d, note in NEWS_ASSETS]
+    res = {"ts": time.time(), "source": used, "released": released[:25], "upcoming": news_upcoming(),
+           "usd": {"net": net, "count": len(usd_recent), "lean": lean, "assets": assets},
+           "diag": dict(NEWS_DIAG)}
+    return cache_set("news_all", res)
+
+
+NEWS_HTML = r"""<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>الأخبار الاقتصادية</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0b1317;--panel:#101b21;--raise:#16252d;--hair:#223540;--bone:#eae4d6;--mute:#8a9ba3;--buy:#38d9a9;--sell:#ff6f59;--wait:#d4b36a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--bone);font-family:"IBM Plex Sans Arabic",Tahoma,sans-serif;line-height:1.8}
+main{max-width:860px;margin:0 auto;padding:18px 16px 60px}
+h1{font-size:20px;margin:0 0 4px}.sub{color:var(--mute);font-size:13px;margin-bottom:14px}
+h2{font-size:15px;margin:22px 0 8px;font-weight:600}
+.bar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+button,a.b{background:var(--bone);color:var(--bg);border:0;border-radius:6px;padding:7px 16px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
+a.b.o{background:transparent;color:var(--bone);border:1px solid var(--hair)}
+button:disabled{opacity:.5}
+#st{color:var(--mute);font-size:13px}
+.n{font-variant-numeric:tabular-nums;direction:ltr;unicode-bidi:isolate;display:inline-block}
+.up{color:var(--buy)}.dn{color:var(--sell)}.mu{color:var(--mute)}
+.box{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px 14px;font-size:14px}
+.box b{font-size:16px}
+.ass{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.ass span{border:1px solid var(--hair);border-radius:5px;padding:1px 10px;font-size:13px}
+.ass span.up{border-color:var(--buy)}.ass span.dn{border-color:var(--sell)}
+.card{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:10px 14px;margin-top:8px;font-size:14px;border-inline-start:4px solid var(--hair)}
+.card.up{border-inline-start-color:var(--buy)}.card.dn{border-inline-start-color:var(--sell)}
+.card .t{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.card .t b{font-weight:600}
+.tag{font-size:11px;border:1px solid var(--hair);border-radius:4px;padding:0 7px;color:var(--mute)}
+.vals{display:flex;flex-wrap:wrap;gap:4px 18px;margin-top:4px;font-size:13px;color:var(--mute)}
+.vals b{color:var(--bone);font-weight:500;font-size:14px}
+.res{margin-top:4px;font-size:13px}
+.row{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:8px 12px;margin-top:6px;font-size:13px}
+.warn{color:var(--wait);font-size:13px;margin-top:8px}
+.note{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px 14px;margin-top:18px;font-size:13px;color:var(--mute)}
+.note b{color:var(--bone);font-weight:500}
+</style></head><body><main>
+<h1>الأخبار الاقتصادية</h1>
+<div class="sub">الأرقام التي صدرت مقابل التوقعات، وأثرها المحتمل على الدولار والأصول. معلومات للاطلاع فقط، لا تغيّر إشارات البوت ولا جودة خطته.</div>
+<div class="bar"><button id="go">حدّث</button><a class="b o" id="hunt" href="/hunter">الصيد</a><a class="b o" id="flow" href="/flow">كبار</a><span id="st"></span></div>
+<div id="out"></div>
+<div class="note"><b>كيف تقرأ الصفحة</b><br>
+<b>الاتجاه:</b> الرقم الأعلى من التوقع يدعم عملة صاحبه غالباً، إلا في البطالة وطلبات الإعانة فالعكس. وحكم «إيجابي أو سلبي» يأتي من القناة نفسها، وإن غاب فأحسبه أنا من الفرق وأكتب ذلك.<br>
+<b>حجم المفاجأة:</b> تقدير تقريبي من الفرق عن التوقع، وليس مقياساً دقيقاً.<br>
+<b>ميل الدولار:</b> مجموع أحكام أرقام أمريكا في آخر 24 ساعة. رقم واحد ضعيف لا يصنع اتجاهاً، والسوق قد يتجاهله أو يعاكسه إن كان متوقعاً مسبقاً.<br>
+<b>حدود:</b> لم أختبر أثر الأخبار على نتائج البوت تاريخياً، فلا أعرف إن كانت تحسّن الصفقات. اعتبرها سياقاً تقرأه بنفسك.</div>
+</main>
+<script>
+(function(){
+var $=function(i){return document.getElementById(i)},token=new URLSearchParams(location.search).get('token')||'',HDR={'X-Token':token},busy=false;
+function lk(i,p){$(i).href=p+(token?'?token='+encodeURIComponent(token):'')}lk('hunt','/hunter');lk('flow','/flow');
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function when(ts){var d=new Date(ts*1000),m=(Date.now()/1000-ts)/60;return m<1?'الآن':m<60?'قبل '+Math.round(m)+' د':m<1440?'قبل '+Math.round(m/60)+' س':d.toLocaleDateString('ar',{day:'numeric',month:'numeric'})+' '+d.toLocaleTimeString('ar',{hour:'2-digit',minute:'2-digit'})}
+function at(ts){var d=new Date(ts*1000);return d.toLocaleDateString('ar',{weekday:'short',day:'numeric',month:'numeric'})+' '+d.toLocaleTimeString('ar',{hour:'2-digit',minute:'2-digit'})}
+var CN={USD:'أمريكا',GBP:'بريطانيا',EUR:'أوروبا',JPY:'اليابان',AUD:'أستراليا',CAD:'كندا',NZD:'نيوزيلندا',CHF:'سويسرا',CNY:'الصين'};
+function summary(u){var l=u.lean,txt=l>0?'يميل لدعم الدولار':l<0?'يميل لإضعاف الدولار':'محايد أو غير كافٍ',c=l>0?'up':l<0?'dn':'mu';
+ var h='<div class="box"><b class="'+c+'">'+txt+'</b> <span class="mu">· '+u.count+' رقم أمريكي في آخر 24 ساعة · الصافي <span class="n">'+Math.abs(u.net)+'</span> '+(u.net<0?'سلبي':u.net>0?'إيجابي':'متعادل')+'</span>';
+ if(l!==0){h+='<div class="ass">'+u.assets.map(function(a){return '<span class="'+(a.dir>0?'up':'dn')+'">'+esc(a.name)+' '+(a.dir>0?'↑':'↓')+(a.note==='أضعف'?' (أثر أضعف)':'')+'</span>'}).join('')+'</div>'}
+ return h+'</div>'}
+function card(x){var c=x.sign>0?'up':x.sign<0?'dn':'';
+ var res=x.sign===0?'<span class="mu">مطابق أو غير محدد</span>':'<span class="'+c+'">'+(x.sign>0?'إيجابي':'سلبي')+' لـ'+esc(CN[x.ccy]||x.ccy)+(x.src==='computed'?' <span class="mu">(حسبته أنا من الفرق)</span>':'')+'</span>';
+ var df=x.diff==null?'':' <span class="mu">· الفرق <span class="n">'+(x.diff>0?'+':'')+x.diff+'</span>'+(x.size?' · مفاجأة '+esc(x.size):'')+'</span>';
+ return '<div class="card '+c+'"><div class="t"><span class="tag">'+esc(CN[x.country]||x.country)+'</span><b>'+esc(x.name)+'</b><span class="mu">'+when(x.ts)+'</span></div>'
+ +'<div class="vals"><span>الحالي <b class="n">'+esc(x.act)+'</b></span><span>التقدير <b class="n">'+esc(x.fc||'-')+'</b></span><span>السابق <b class="n">'+esc(x.prev||'-')+'</b></span></div>'
+ +'<div class="res">'+res+df+'</div></div>'}
+function up_(a){return a.length?a.map(function(e){return '<div class="row"><span class="tag">'+esc(CN[e.country]||e.country)+'</span> '+esc(e.name)+' <span class="mu">· '+at(e.ts)+(e.fc?' · التوقع <span class="n">'+esc(e.fc)+'</span>':'')+(e.prev?' · السابق <span class="n">'+esc(e.prev)+'</span>':'')+'</span></div>'}).join(''):'<div class="row mu">لا أحداث عالية التأثير قريباً.</div>'}
+function render(d){
+ var h='<h2>ميل الدولار الآن</h2>'+summary(d.usd)+'<h2>ما صدر مؤخراً</h2>'+(d.released.length?d.released.map(card).join(''):'<div class="row mu">لا أرقام صدرت خلال 3 أيام في المصادر المتاحة.</div>')
+  +'<h2>قادم خلال 36 ساعة</h2>'+up_(d.upcoming);
+ var w=[];if(d.diag.channel==='failed')w.push('تعذر فتح قناة الأخبار');else if(d.diag.channel==='empty')w.push('لم أجد أرقاماً في القناة (قد يكون تنسيق المنشورات تغيّر)');
+ if(d.source==='calendar')w.push('الأرقام الحالية من التقويم الاحتياطي وقد تتأخر');else if(d.source==='none')w.push('لا مصدر أعطى أرقاماً صادرة الآن');
+ if(w.length)h+='<div class="warn">'+w.map(esc).join(' · ')+'</div>';
+ $('out').innerHTML=h;$('st').textContent='آخر تحديث '+new Date(d.ts*1000).toLocaleTimeString('ar')}
+function run(){if(busy)return;busy=true;$('go').disabled=true;$('st').textContent='جارٍ الجلب…';
+ fetch('/api/news',{headers:HDR}).then(function(r){return r.json()}).then(function(d){if(d.error){$('st').textContent=d.error;return}render(d)})
+ .catch(function(){$('st').textContent='تعذر الاتصال بالخادم'}).then(function(){busy=false;$('go').disabled=false})}
+$('go').onclick=run;run();setInterval(run,60000);
+})();
+</script></body></html>"""
+
 CHART_HTML = r"""<!DOCTYPE html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -3282,6 +3528,7 @@ CHART_HTML = r"""<!DOCTYPE html>
     <div id="sigBox"><span id="sigLabel">-</span><div class="gauge" id="gauge"><i></i><i></i><i></i><i></i><i></i><b class="nd"></b></div></div>
     <button class="btn" id="layBtn">الطبقات ▾</button>
     <button class="btn" id="sideBtn">الأصول</button>
+    <a class="btn" id="nwBtn" href="/news">أخبار</a>
     <a class="btn" id="flBtn" href="/flow">كبار</a>
     <a class="btn" id="hnBtn" href="/hunter">صيد</a>
     <a class="btn" id="btBtn" href="/backtest">اختبار</a>
@@ -3357,6 +3604,7 @@ $('back').href='/dashboard'+(token?'?token='+encodeURIComponent(token):'');
 $('btBtn').href='/backtest'+(token?'?token='+encodeURIComponent(token):'');
 $('hnBtn').href='/hunter'+(token?'?token='+encodeURIComponent(token):'');
 $('flBtn').href='/flow'+(token?'?token='+encodeURIComponent(token):'');
+$('nwBtn').href='/news'+(token?'?token='+encodeURIComponent(token):'');
 function showMsg(t){var m=$('msg');if(t){m.textContent=t;m.style.display='flex'}else m.style.display='none'}
 var toastT=null;
 function toast(t){var e=$('toast');if(!t){e.style.display='none';return}e.textContent=t;e.style.display='block';clearTimeout(toastT);toastT=setTimeout(function(){e.style.display='none'},4000)}
@@ -4348,6 +4596,26 @@ def api_flow():
         return jsonify(clean(flow_all()))
     except Exception:
         logger.exception("flow failed")
+        return jsonify({"error": "فشل جلب البيانات"}), 502
+
+
+@app.route("/news")
+def news_page():
+    if not authorized():
+        return Response("Unauthorized", status=401)
+    return Response(NEWS_HTML, mimetype="text/html")
+
+
+@app.route("/api/news")
+def api_news():
+    if not authorized():
+        return jsonify({"error": "غير مصرح"}), 401
+    if rate_limited(client_ip(), limit=30, bucket="news"):
+        return jsonify({"error": "عدد الطلبات كبير"}), 429
+    try:
+        return jsonify(clean(news_all()))
+    except Exception:
+        logger.exception("news failed")
         return jsonify({"error": "فشل جلب البيانات"}), 502
 
 
