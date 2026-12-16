@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.1 (web)
+Quant Trading Bot v6.1.1 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -3182,8 +3182,11 @@ def _news_text(html_chunk):
 
 
 def _news_val(s):
-    s = re.sub(r"[^\w\.\-%+KMBkmb/ ]", " ", s or "", flags=re.U).strip()
-    s = re.sub(r"\s+", " ", s)
+    s = re.sub(r"[^\w\.\-\u2212%+KMBkmb/ ]", " ", s or "", flags=re.U).replace("\u2212", "-")
+    s = re.sub(r"\s+", " ", s).strip()
+    nums = re.findall(r"\d[\d.]*[KMBkmb]?", s)
+    if len(nums) == 1:  # الإشارة والنسبة قد تصل بترتيب معكوس من النص العربي مثل %0.1-
+        return (("-" if "-" in s else "") + nums[0] + ("%" if "%" in s else ""))[:24]
     return s[:24]
 
 
@@ -3309,8 +3312,8 @@ def news_all():
         used = "calendar" if released else "none"
         NEWS_DIAG["fallback"] = used
     usd_recent = [x for x in released if x["ccy"] == "USD" and time.time() - x["ts"] <= 24 * 3600]
-    net = sum(x["sign"] for x in usd_recent)
-    n_known = sum(1 for x in usd_recent if x["sign"] != 0)
+    net = sum(x["sign"] for x in usd_recent if x["diff"] != 0)  # الرقم المطابق للتوقع لا يحرّك الميل
+    n_known = sum(1 for x in usd_recent if x["sign"] != 0 and x["diff"] != 0)
     lean = 0 if not n_known or net == 0 else (1 if net > 0 else -1)
     assets = [{"name": n, "dir": 0 if lean == 0 else lean * d, "note": note} for n, d, note in NEWS_ASSETS]
     res = {"ts": time.time(), "source": used, "released": released[:25], "upcoming": news_upcoming(),
@@ -3380,7 +3383,7 @@ function summary(u){var l=u.lean,txt=l>0?'يميل لدعم الدولار':l<0?
  return h+'</div>'}
 function card(x){var c=x.sign>0?'up':x.sign<0?'dn':'';
  var res=x.sign===0?'<span class="mu">مطابق أو غير محدد</span>':'<span class="'+c+'">'+(x.sign>0?'إيجابي':'سلبي')+' لـ'+esc(CN[x.ccy]||x.ccy)+(x.src==='computed'?' <span class="mu">(حسبته أنا من الفرق)</span>':'')+'</span>';
- var df=x.diff==null?'':' <span class="mu">· الفرق <span class="n">'+(x.diff>0?'+':'')+x.diff+'</span>'+(x.size?' · مفاجأة '+esc(x.size):'')+'</span>';
+ var df=x.diff===0?' <span class="mu">· مطابق للتوقع'+(x.src==='channel'&&x.sign!==0?' (الحكم من القناة)':'')+'</span>':x.diff==null?'':' <span class="mu">· الفرق <span class="n">'+(x.diff>0?'+':'')+x.diff+'</span>'+(x.size?' · مفاجأة '+esc(x.size):'')+'</span>';
  return '<div class="card '+c+'"><div class="t"><span class="tag">'+esc(CN[x.country]||x.country)+'</span><b>'+esc(x.name)+'</b><span class="mu">'+when(x.ts)+'</span></div>'
  +'<div class="vals"><span>الحالي <b class="n">'+esc(x.act)+'</b></span><span>التقدير <b class="n">'+esc(x.fc||'-')+'</b></span><span>السابق <b class="n">'+esc(x.prev||'-')+'</b></span></div>'
  +'<div class="res">'+res+df+'</div></div>'}
