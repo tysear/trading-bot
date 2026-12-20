@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.2.1 (web)
+Quant Trading Bot v6.3 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -2339,6 +2339,78 @@ BT_JOBS = {}
 BT_COST_PCT = {"forex": 0.012, "crypto": 0.04, "other": 0.02}  # تكلفة سبريد/انزلاق تقريبية لكل صفقة (% من السعر)
 BT_MAX_BARS = 72
 BT_WARM = 300
+BT_THIN_COST_MULT = 2.0   # اختبار ضغط: تضاعف التكلفة في ساعات الرقة
+LIQ_MIN_REL = 0.5         # حجم الشمعة أقل من نصف متوسط آخر 20 شمعة = رقة
+LIQ_SESS = ("asia", "london", "overlap", "ny")
+
+
+def liq_session(hr):
+    """الجلسة حسب ساعة UTC (تقريبية): آسيا/الليل 22-07، لندن 07-12، تداخل لندن+نيويورك 12-17، نيويورك المتأخر 17-22."""
+    if hr >= 22 or hr < 7:
+        return "asia"
+    if hr < 12:
+        return "london"
+    if hr < 17:
+        return "overlap"
+    return "ny"
+
+
+def liq_time_thin_reason(hr, dow, cls):
+    """سبب الرقة بالوقت أو None. hr بتوقيت UTC، dow: الاثنين=0."""
+    if cls != "crypto":
+        if dow == 5 or (dow == 6 and hr < 22):
+            return "closed"
+    elif dow >= 5:
+        return "weekend"
+    if hr >= 22 or hr < 7:
+        return "night"
+    if cls != "crypto" and dow == 4 and hr >= 19:
+        return "friday"
+    return None
+
+
+def liq_time_thin(hr, dow, cls):
+    return liq_time_thin_reason(hr, dow, cls) is not None
+
+
+def liq_rel_volume(df, n=20):
+    """حجم كل شمعة نسبةً إلى متوسط الشموع العشرين السابقة، أو None إن لم يتوفر حجم موثوق (مثل الفوركس في Yahoo)."""
+    try:
+        vol = df["volume"].astype(float)
+    except Exception:
+        return None
+    if len(vol) < 40 or float((vol > 0).mean()) < 0.9:
+        return None
+    base = vol.shift(1).rolling(n, min_periods=10).mean()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return vol / base
+
+
+LIQ_REASON_AR = {"closed": "السوق مغلق (عطلة الأسبوع)", "weekend": "عطلة نهاية الأسبوع (سيولة أقل في الكريبتو)",
+                 "night": "خارج الجلسات الرئيسية (بين 01:00 و10:00 بتوقيت عمّان)",
+                 "friday": "آخر الجمعة: خطر فجوة بعد الإغلاق", "lowvol": "حجم الشمعة الأخيرة أقل من نصف المتوسط"}
+
+
+def hunt_liq(sym, w):
+    """وسم السيولة للهنتر: تحذير فقط، لا يغيّر الحالة ولا التنبيه."""
+    now = datetime.now(timezone.utc)
+    cls = asset_class(sym)
+    reasons = []
+    r = liq_time_thin_reason(now.hour, now.weekday(), cls)
+    if r:
+        reasons.append(r)
+    rel = None
+    rv = liq_rel_volume(w)
+    if rv is not None and len(rv) >= 3:
+        v = rv.iloc[-2]  # آخر شمعة مكتملة
+        if np.isfinite(v):
+            rel = float(v)
+            if rel < LIQ_MIN_REL:
+                reasons.append("lowvol")
+    return {"ok": not reasons, "sess": liq_session(now.hour), "rel": rel, "has_vol": rv is not None,
+            "reasons": [LIQ_REASON_AR[x] for x in reasons]}
+
+
 BT_VARIANTS = [
     ("all", "كل إشارات البوت"),
     ("tf2", "+ توافق 1h و4h"),
@@ -2347,6 +2419,8 @@ BT_VARIANTS = [
     ("good", "+ جودة الخطة «جيدة»"),
     ("follow", "قاعدتك: اتجاه 1d + السعر مع افتتاح اليوم"),
     ("follow_turn", "قاعدتك عند لحظة العبور فقط"),
+    ("tf3_liq", "توافق 1h و4h و1d، بدون ساعات الرقة"),
+    ("follow_liq", "قاعدتك، بدون ساعات الرقة"),
 ]
 
 
@@ -2440,6 +2514,21 @@ def _bt_wilson(k, n):
     return [max(0.0, mid - half) * 100, min(1.0, mid + half) * 100]
 
 
+def _bt_grp(g):
+    if not g:
+        return {"n": 0}
+    r = np.array([t["r2"] for t in g])
+    k = sum(1 for t in g if t["kind"] == "tp1")
+    return {"n": len(g), "avg": float(r.mean()), "tot": float(r.sum()), "hit": k / len(g) * 100}
+
+
+def _bt_liq(trades):
+    out = {s: _bt_grp([t for t in trades if t.get("sess") == s]) for s in LIQ_SESS}
+    out["thin"] = _bt_grp([t for t in trades if t.get("thin")])
+    out["normal"] = _bt_grp([t for t in trades if not t.get("thin")])
+    return out
+
+
 def _bt_stats(trades):
     n = len(trades)
     if n == 0:
@@ -2467,7 +2556,9 @@ def _bt_stats(trades):
             "total_r2": float(r2.sum()), "max_dd_r2": dd(r2), "max_loss_streak": best,
             "pf": float(pos / neg) if neg > 0 else None,
             "longs": sum(1 for t in trades if t["side"] > 0), "shorts": sum(1 for t in trades if t["side"] < 0),
-            "equity": [round(float(v), 2) for v in cum2[::step]]}
+            "equity": [round(float(v), 2) for v in cum2[::step]],
+            "liq": _bt_liq(trades),
+            "stress_r2": float(sum(t["r2"] - (t.get("cr", 0.0) * (BT_THIN_COST_MULT - 1) if t.get("thin") else 0.0) for t in trades))}
 
 
 def run_backtest(symbol, days, stride, key):
@@ -2492,11 +2583,25 @@ def run_backtest(symbol, days, stride, key):
                 job["done"] = k + 1
             cls = asset_class(symbol)
             cost_pct = BT_COST_PCT[cls]
+            # السيولة: الوقت بتوقيت UTC (يُحوَّل من توقيت الفهرس) + الحجم النسبي حيث يوجد حجم موثوق
+            ix = df.index.tz_convert("UTC") if getattr(df.index, "tz", None) is not None else df.index
+            hrs, dows = ix.hour.values, ix.dayofweek.values
+            tthin = np.array([liq_time_thin(int(a), int(b), cls) for a, b in zip(hrs, dows)])
+            sess_arr = [liq_session(int(a)) for a in hrs]
+            rv = liq_rel_volume(df)
+            vthin = (rv.values < LIQ_MIN_REL) if rv is not None else np.zeros(n, dtype=bool)
+
+            def thin_sig(i):
+                return bool(tthin[i + 1] or vthin[i])
 
             def flt(name, i, p):
                 s = p["side"]
                 if s == 0:
                     return False
+                if name.endswith("_liq"):
+                    if thin_sig(i):
+                        return False
+                    name = name[:-4]
                 if name == "all":
                     return True
                 if name in ("follow", "follow_turn"):
@@ -2535,13 +2640,15 @@ def run_backtest(symbol, days, stride, key):
                         continue
                     kind, j, r1, r2 = _bt_sim(s, entry, sl, tp1, tp2, h, l, c, i + 1, risk)
                     cost_r = entry * cost_pct / 100 / risk
-                    trades.append({"kind": kind, "r1": r1 - cost_r, "r2": r2 - cost_r, "side": s, "rr": abs(tp1 - entry) / risk})
+                    trades.append({"kind": kind, "r1": r1 - cost_r, "r2": r2 - cost_r, "side": s, "rr": abs(tp1 - entry) / risk,
+                                   "sess": sess_arr[i + 1], "thin": thin_sig(i), "cr": cost_r})
                     busy = j
                 st = _bt_stats(trades)
                 st.update({"key": name, "label": label})
                 variants.append(st)
             job["result"] = {"symbol": symbol, "class": cls, "days": days, "stride": stride, "bars": n,
-                             "from": str(df.index[0]), "to": str(df.index[-1]), "cost_pct": cost_pct, "variants": variants}
+                             "from": str(df.index[0]), "to": str(df.index[-1]), "cost_pct": cost_pct, "variants": variants,
+                             "has_vol": rv is not None, "thin_cost_mult": BT_THIN_COST_MULT}
             job["state"] = "done"
     except Exception as e:
         logger.exception("backtest failed")
@@ -2599,6 +2706,7 @@ svg{display:block;width:120px;height:26px}
 R وحدة المخاطرة: -1R يعني خسارة الوقف كاملاً، و+2R ربح ضعف المخاطرة. «الخروج الكامل» يقفل كل الصفقة عند الهدف 1، و«نصف/نصف» يقفل النصف عند الهدف 1 وينقل الوقف إلى الدخول ويترك النصف للهدف 2.<br>
 تُحسب تكلفة تقريبية للسبريد والانزلاق في كل صفقة. إن لمست الشمعة الوقف والهدف معاً فالوقف يُحتسب أولاً.<br>
 فريم 15 دقيقة غير متاح تاريخياً لأكثر من نحو شهرين، لذلك التوافق هنا على 1h و4h و1d.<br>
+<b>السيولة:</b> الجلسات تقريبية بتوقيت UTC (الليل بين 22:00 و07:00)، والرقة بالوقت تشمل آخر الجمعة. هذا اختبار للفكرة وليس دليلاً على أن الفلتر يحسّن الأداء: قارن صفّي «بدون ساعات الرقة» بنظيريهما ولاحظ عدد الصفقات المحذوفة.<br>
 <b>تحذير:</b> العينة الصغيرة (أقل من 30 صفقة) لا يُعتمد عليها. وكثرة المقارنات بين الشروط تزيد احتمال أن يظهر شرط «ناجح» بالمصادفة. النتيجة السابقة لا تضمن المستقبل.</div>
 </main>
 <script>
@@ -2611,6 +2719,16 @@ function spark(a){if(!a||a.length<2)return '';var w=120,h=26,mn=Math.min.apply(0
  var p=a.map(function(v,i){return (i/(a.length-1)*w).toFixed(1)+','+(h-2-(v-mn)/r*(h-4)).toFixed(1)}).join(' ');
  var z=(h-2-(0-mn)/r*(h-4)).toFixed(1),up=a[a.length-1]>=0;
  return '<svg viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none"><line x1="0" x2="'+w+'" y1="'+z+'" y2="'+z+'" stroke="#223540"/><polyline points="'+p+'" fill="none" stroke="'+(up?'#38d9a9':'#ff6f59')+'" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>'}
+var SN={asia:'آسيا / الليل (01–10 عمّان)',london:'لندن (10–15)',overlap:'لندن + نيويورك (15–20)',ny:'نيويورك المتأخر (20–01)',thin:'ساعات الرقة (وقتاً أو حجماً)',normal:'ساعات عادية'};
+function liqTable(v,r){
+  if(!v||!v.n||!v.liq)return '';
+  var L=v.liq,h='<div class="sub" style="margin-top:12px"><b>'+v.label+'</b> · وقت الدخول بتوقيت عمّان</div><div class="tw"><table><tr><th>الفترة</th><th>الصفقات</th><th>وصل الهدف 1</th><th>متوسط R (نصف/نصف)</th><th>إجمالي R</th></tr>';
+  ['asia','london','overlap','ny','thin','normal'].forEach(function(s){var g=L[s]||{n:0};
+    if(!g.n){h+='<tr><td>'+SN[s]+'</td><td class="n">0</td><td colspan="3" class="mu">لا صفقات</td></tr>';return}
+    h+='<tr><td>'+SN[s]+(g.n<30?' <span class="warn">عينة صغيرة</span>':'')+'</td><td class="n">'+g.n+'</td><td class="n">'+f(g.hit,0)+'%</td>'+
+      '<td class="n '+(g.avg>=0?'up':'dn')+'">'+f(g.avg,2)+'</td><td class="n '+(g.tot>=0?'up':'dn')+'">'+f(g.tot,1)+'</td></tr>'});
+  h+='</table></div><div class="sub" style="margin-top:6px">لو تضاعفت التكلفة في ساعات الرقة ('+r.thin_cost_mult+'×): إجمالي R = <span class="n '+(v.stress_r2>=0?'up':'dn')+'">'+f(v.stress_r2,1)+'</span> بدل <span class="n">'+f(v.total_r2,1)+'</span></div>';
+  return h}
 function show(r){
   var h='<div class="tw"><table><tr><th>الشرط</th><th>الصفقات</th><th>وصل الهدف 1</th><th>الوقف</th><th>انتهت بالوقت</th><th>نسبة التعادل</th><th>متوسط R (كامل)</th><th>متوسط R (نصف/نصف)</th><th>إجمالي R</th><th>أقصى تراجع</th><th>أسوأ خسائر متتالية</th><th>المنحنى</th></tr>';
   r.variants.forEach(function(v){
@@ -2623,6 +2741,10 @@ function show(r){
       '<td class="n '+(v.total_r2>=0?'up':'dn')+'">'+f(v.total_r2,1)+'</td><td class="n">'+f(v.max_dd_r2,1)+'R</td><td class="n">'+v.max_loss_streak+'</td><td>'+spark(v.equity)+'</td></tr>';
   });
   h+='</table></div><div class="sub" style="margin-top:8px">'+r.symbol+' · '+r.bars+' شمعة ساعة · من '+r.from.slice(0,10)+' إلى '+r.to.slice(0,10)+' · تكلفة تقديرية '+r.cost_pct+'% لكل صفقة</div>';
+  var vm={};r.variants.forEach(function(v){vm[v.key]=v});
+  h+='<div class="sub" style="margin-top:22px;font-size:15px;color:var(--bone)"><b>السيولة والجلسات</b></div>';
+  h+='<div class="sub">'+(r.has_vol?'الرقة هنا = خارج الجلسات الرئيسية أو حجم الشمعة أقل من نصف المتوسط.':'لا يتوفر حجم موثوق لهذا الأصل، فالرقة محسوبة بالوقت فقط.')+'</div>';
+  ['all','follow'].forEach(function(k){h+=liqTable(vm[k],r)});
   $('out').innerHTML=h;
 }
 function poll(url){
@@ -2689,6 +2811,10 @@ def hunt_one(sym):
         plan = _bt_plan(w, len(w) - 1)
         price = float(w["close"].iloc[-1])
         item["price"] = price
+        try:
+            item["liq"] = hunt_liq(sym, w)
+        except Exception:
+            logger.exception("liq tag failed %s", sym)
         tr = {"1h": _hunt_trend_last(w, False), "4h": _hunt_trend_last(d4), "1d": _hunt_trend_last(dd),
               "der": int(_bt_deriv(w["close"])[-1])}
         item["trends"] = tr
@@ -2759,6 +2885,9 @@ def hunt_loop():
                     side = it["side"]
                     text = (f"صفقة مكتملة {'شراء' if side > 0 else 'بيع'}: توافق 1h/4h/1d والمشتقة، "
                             f"جودة الخطة {p['quality']}، الوقف {fmt_price(p['sl'])}، الهدف1 {fmt_price(p['tp1'])}")
+                    lq = it.get("liq") or {}
+                    if lq.get("reasons"):
+                        text += " ⚠ سيولة ضعيفة: " + "؛ ".join(lq["reasons"])
                     alert = save_alert(sym, "1h", "hunt_full", side, it["price"], it["action"] or "", text)
                     if alert:
                         broadcast_alert(alert)
@@ -2855,6 +2984,7 @@ function card(it){
  else if(it.status==='invalid')h+='<span class="tag wait">الخطة لا تصح عند السعر الحالي</span>';
  else h+='<span class="tag">'+esc(it.error||'خطأ')+'</span>';
  if(it.plan&&!it.top)h+='<span class="tag">جودة الخطة: '+esc(it.plan.quality)+'</span>';
+ if(it.liq&&it.status!=='error'&&it.status!=='wait')h+=it.liq.ok?'<span class="tag">سيولة: جيدة</span>':'<span class="tag wait">سيولة ضعيفة</span>';
  h+='</div>';
  if(it.trends)h+=chips(it);
  if(it.status==='wait')h+='<div class="mu">'+esc(it.note||'')+'</div>';
@@ -2865,6 +2995,7 @@ function card(it){
   if(p.limit)h+='<div class="mu" style="margin-top:6px">دخول بديل عند التراجع إلى '+esc(p.limit.kind)+' قرب '+px(p.limit.entry)+'</div>';
   if(it.status==='near'&&it.missing)h+='<div class="warn">ناقص: '+it.missing.map(function(k){return k==='der'?'المشتقة':k}).join('، ')+'</div>';
   (p.notes||[]).slice(0,2).forEach(function(n){h+='<div class="mu">• '+esc(n)+'</div>'})}
+ if(it.liq&&!it.liq.ok&&(it.status==='full'||it.status==='near'))h+='<div class="warn">⚠ '+it.liq.reasons.map(esc).join('، ')+'. تتسع الفروق وقد يضرب الوقف بسهولة؛ هذا تحذير فقط ولم يغيّر الإشارة.</div>';
  if(it.news)h+='<div class="warn">⚠ حدث أمريكي قريب: '+esc(it.news.title)+' '+(it.news.mins>=0?'بعد '+it.news.mins+' د':'قبل '+(-it.news.mins)+' د')+'. تتسع فروق الأسعار وقت الصدور.</div>';
  return h+'</div>'}
 function render(){
