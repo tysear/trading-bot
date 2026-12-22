@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.3 (web)
+Quant Trading Bot v6.4 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -757,6 +757,10 @@ def smc_analysis(df, atr):
 
         sweeps = _sweeps(h, l, c, highs_idx, lows_idx)
         recent = [dict(s, bars_ago=n - 1 - s["idx"]) for s in sweeps if s["idx"] >= n - 8][-3:][::-1]
+        sw24 = {1: None, -1: None}
+        for s in sweeps:
+            if s["idx"] >= n - 24:
+                sw24[int(s["dir"])] = n - 1 - s["idx"]   # الأحدث يطغى (القائمة مرتبة زمنياً)
         stats = _sweep_stats(sweeps, h, l, c, atr_at)
         above, below = _liquidity(h, l, price, atr, highs_idx, lows_idx)
         fvgs = _fvgs(h, l, price, atr)
@@ -806,7 +810,7 @@ def smc_analysis(df, atr):
             "trend": int(trend), "trend_label": trend_label, "last_structure": last,
             "recent_events": [{"type": e["type"], "dir": e["dir"], "level": e["level"], "bars_ago": n - 1 - e["idx"]}
                               for e in events[-3:]],
-            "liquidity_above": above, "liquidity_below": below, "recent_sweeps": recent,
+            "liquidity_above": above, "liquidity_below": below, "recent_sweeps": recent, "sw24": sw24,
             "fvg": fvgs, "order_blocks": obs, "zone": zone, "sweep_stats": stats, "notes": notes,
         }
     except Exception:
@@ -2421,6 +2425,10 @@ BT_VARIANTS = [
     ("follow_turn", "قاعدتك عند لحظة العبور فقط"),
     ("tf3_liq", "توافق 1h و4h و1d، بدون ساعات الرقة"),
     ("follow_liq", "قاعدتك، بدون ساعات الرقة"),
+    ("td", "اتجاه 1d فقط (مرجع المقارنة)"),
+    ("td_liq", "اتجاه 1d + سيولة السوق (بدون ساعات الرقة)"),
+    ("td_sweep", "اتجاه 1d + كنس سيولة لصالحه (آخر 24 شمعة)"),
+    ("td_sweep_liq", "اتجاه 1d + كنس السيولة + سيولة السوق"),
 ]
 
 
@@ -2473,7 +2481,11 @@ def _bt_plan(df, i):
         dst = (deriv_analysis(w, times) or {}).get("state")
     except Exception:
         dst = None
-    return build_plan(action, ind, smc, w["high"].values.astype(float), w["low"].values.astype(float), note, dst)
+    plan = build_plan(action, ind, smc, w["high"].values.astype(float), w["low"].values.astype(float), note, dst)
+    if isinstance(plan, dict):
+        # dir>0: كُنس قاع (لصالح الشراء)، dir<0: كُنست قمة (لصالح البيع). القيمة = قبل كم شمعة (خلال 24 شمعة) أو None
+        plan["sw24"] = (smc or {}).get("sw24") or {1: None, -1: None}
+    return plan
 
 
 def _bt_sim(side, entry, sl, tp1, tp2, h, l, c, start, risk):
@@ -2612,6 +2624,11 @@ def run_backtest(symbol, days, stride, key):
                     if not on(i):
                         return False
                     return name == "follow" or (i - stride >= 0 and not on(i - stride))
+                if name in ("td", "td_sweep"):
+                    # الاتجاه العام (اليومي) مع الخطة؛ والنسخة الثانية تشترط كنس سيولة هيكلي لصالح الصفقة
+                    if td[i] != s:
+                        return False
+                    return name == "td" or (p.get("sw24") or {}).get(s) is not None
                 if not (t1[i] == s and t4[i] == s):
                     return False
                 if name == "tf2":
@@ -2706,6 +2723,7 @@ svg{display:block;width:120px;height:26px}
 R وحدة المخاطرة: -1R يعني خسارة الوقف كاملاً، و+2R ربح ضعف المخاطرة. «الخروج الكامل» يقفل كل الصفقة عند الهدف 1، و«نصف/نصف» يقفل النصف عند الهدف 1 وينقل الوقف إلى الدخول ويترك النصف للهدف 2.<br>
 تُحسب تكلفة تقريبية للسبريد والانزلاق في كل صفقة. إن لمست الشمعة الوقف والهدف معاً فالوقف يُحتسب أولاً.<br>
 فريم 15 دقيقة غير متاح تاريخياً لأكثر من نحو شهرين، لذلك التوافق هنا على 1h و4h و1d.<br>
+<b>الاتجاه العام مع السيولة:</b> صفوف «اتجاه 1d» الأربعة تقيس أثر إضافة السيولة إلى الاتجاه اليومي. «كنس السيولة» = كُنست قمة (للبيع) أو قاع (للشراء) في آخر 24 شمعة (يوم كامل) ثم أُغلقت الشمعة عكسه، من تحليل الهيكل في البوت. قارن كل صف بصف «اتجاه 1d فقط»: هل تحسّن متوسط R فعلاً أم حُذفت صفقات فقط؟<br>
 <b>السيولة:</b> الجلسات تقريبية بتوقيت UTC (الليل بين 22:00 و07:00)، والرقة بالوقت تشمل آخر الجمعة. هذا اختبار للفكرة وليس دليلاً على أن الفلتر يحسّن الأداء: قارن صفّي «بدون ساعات الرقة» بنظيريهما ولاحظ عدد الصفقات المحذوفة.<br>
 <b>تحذير:</b> العينة الصغيرة (أقل من 30 صفقة) لا يُعتمد عليها. وكثرة المقارنات بين الشروط تزيد احتمال أن يظهر شرط «ناجح» بالمصادفة. النتيجة السابقة لا تضمن المستقبل.</div>
 </main>
@@ -2833,6 +2851,9 @@ def hunt_one(sym):
             miss = [k for k, v in tr.items() if v != side]
             item["aligned"] = 4 - len(miss)
             item["missing"] = miss
+            lq0 = item.get("liq")
+            item["tl"] = {"trend": tr["1d"] == side, "mkt": (bool(lq0.get("ok")) if lq0 else None),
+                          "sweep": ((plan or {}).get("sw24") or {}).get(side) is not None, "ago": ((plan or {}).get("sw24") or {}).get(side)}
             item["plan"] = {"entry": price, "sl": sl, "tp1": tp1, "tp2": tp2, "rr1": plan["tp1"]["rr"],
                             "rr2": plan["tp2"]["rr"], "risk_pct": plan["risk_pct"], "quality": plan["quality"],
                             "notes": plan["notes"], "limit": plan.get("limit")}
@@ -2987,6 +3008,8 @@ function card(it){
  if(it.liq&&it.status!=='error'&&it.status!=='wait')h+=it.liq.ok?'<span class="tag">سيولة: جيدة</span>':'<span class="tag wait">سيولة ضعيفة</span>';
  h+='</div>';
  if(it.trends)h+=chips(it);
+ if(it.tl&&it.side&&(it.status==='full'||it.status==='near'||it.status==='partial')){var t=it.tl,m=function(v){return v==null?'<span class="mu">—</span>':v?'<span style="color:var(--buy)">✓</span>':'<span style="color:var(--sell)">✗</span>'},c=(t.trend?1:0)+(t.mkt?1:0)+(t.sweep?1:0);
+  h+='<div class="mu" style="margin:4px 0">اتجاه عام مع السيولة ('+c+'/3): اتجاه 1d '+m(t.trend)+' · سيولة السوق '+m(t.mkt)+' · كنس سيولة لصالح الصفقة '+m(t.sweep)+(t.sweep&&t.ago!=null?' (قبل '+t.ago+' شمعة)':'')+'</div>'}
  if(it.status==='wait')h+='<div class="mu">'+esc(it.note||'')+'</div>';
  if(it.plan&&(it.status==='full'||it.status==='near')){var p=it.plan;
   h+='<div class="pl"><div><small>دخول (السعر الحالي)</small><span class="n">'+px(p.entry)+'</span></div><div><small>وقف الخسارة</small><span class="n">'+px(p.sl)+'</span></div>'
