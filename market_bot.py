@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.6 (web)
+Quant Trading Bot v6.6.1 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -2897,6 +2897,17 @@ def _trend_why(close, completed=True):
             f"الإغلاق {'فوق' if close.iloc[k] > e20.iloc[k] else 'تحت'} EMA20")
 
 
+def _d1_note(close):
+    """وصف مختصر لحالة «جانبي» اليومية: ارتداد داخل هبوط أو تراجع داخل صعود (عرض فقط)."""
+    k = -2 if len(close) > 2 else -1
+    e20, e50 = close.ewm(span=20, adjust=False).mean(), close.ewm(span=50, adjust=False).mean()
+    if e20.iloc[k] < e50.iloc[k] and close.iloc[k] > e20.iloc[k]:
+        return "ارتداد داخل هبوط"
+    if e20.iloc[k] > e50.iloc[k] and close.iloc[k] < e20.iloc[k]:
+        return "تراجع داخل صعود"
+    return None
+
+
 def general_trend(dd):
     """الاتجاه العام (طويل): الإغلاق وEMA50 بالنسبة لـEMA200 على اليومي (شمعة مكتملة). None إن قلّت البيانات."""
     c = dd["close"]
@@ -2923,6 +2934,8 @@ def trend_summary(sym):
             return cache_set(f"trendsum_{sym}", out)
         out["d1"] = _hunt_trend_last(dd)
         out["d1_why"] = _trend_why(dd["close"])
+        if out["d1"] == 0:
+            out["d1_note"] = _d1_note(dd["close"])
         live = _hunt_trend_last(dd, False)
         if live != out["d1"]:
             out["d1_live"] = live       # شمعة اليوم الحالية تميل لحالة مختلفة
@@ -3819,14 +3832,14 @@ var HDR={'X-Token':token};
 var TFS=['15m','1h','4h','1d'];
 var TRN={'1':['صاعد','▲','up'],'-1':['هابط','▼','dn'],'0':['جانبي','◆','mu']},trN=0;
 function trEsc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
-function trChip(label,v,why){var t=(v==null)?null:TRN[String(v)];
+function trChip(label,v,why,note){var t=(v==null)?null:TRN[String(v)];
   if(!t)return '<span class="tc mu" title="'+trEsc(why||'')+'">'+label+': <b>غير متاح</b></span>';
-  return '<span class="tc '+t[2]+'" title="'+trEsc(why||'')+'">'+label+': <b>'+t[0]+' '+t[1]+'</b></span>'}
+  return '<span class="tc '+t[2]+'" title="'+trEsc(why||'')+'">'+label+': <b>'+t[0]+' '+t[1]+(v===0&&note?' ('+trEsc(note)+')':'')+'</b></span>'}
 function loadTrend(){var sym=st.sym;st.trSym=sym;
   fetch('/api/trend?symbol='+encodeURIComponent(sym),{headers:HDR}).then(function(r){return r.json()}).then(function(j){
     if(sym!==st.sym||!j)return;var el=$('trendBar');if(!el)return;
     if(j.error){el.innerHTML='<span class="sm">'+trEsc(j.error)+'</span>';return}
-    var h=trChip('الاتجاه اليومي',j.d1,j.d1_why)+trChip('الاتجاه العام',j.gen,j.gen_why)+trChip('4h',j.h4,'')+trChip('1h',j.h1,'');
+    var h=trChip('الاتجاه اليومي',j.d1,j.d1_why,j.d1_note)+trChip('الاتجاه العام',j.gen,j.gen_why)+trChip('4h',j.h4,'')+trChip('1h',j.h1,'');
     var s=[];if(j.d1_why)s.push('اليومي: '+j.d1_why);
     if(j.d1_live!=null&&TRN[String(j.d1_live)])s.push('مع شمعة اليوم الحالية: '+TRN[String(j.d1_live)][0]);
     if(j.gen_why)s.push('العام: '+j.gen_why);
