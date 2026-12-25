@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.6.1 (web)
+Quant Trading Bot v6.7 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -2908,6 +2908,52 @@ def _d1_note(close):
     return None
 
 
+STATS_LOOKBACK = 30    # أيام لحساب التذبذب
+STATS_HIST = 365       # أيام لحساب نسبة النوافذ الصاعدة
+STATS_TTL = 300
+
+
+def stats_summary(sym):
+    """الإحصاء والاحتمالات على اليومي: نطاقات تذبذب بلا اتجاه + نسبة النوافذ الصاعدة تاريخياً.
+    معلومات للعرض فقط، لا تدخل في الإشارات ولا الخطط ولا التنبيهات."""
+    hit = cache_get(f"statsum_{sym}", STATS_TTL)
+    if hit is not None:
+        return hit
+    out = {"symbol": sym, "ts": time.time()}
+    try:
+        dd = fetch_ohlcv(sym, "1d")
+        if dd is None or len(dd) < 60:
+            out["error"] = "بيانات يومية غير كافية"
+            return cache_set(f"statsum_{sym}", out)
+        close = dd["close"].astype(float)
+        price = float(close.iloc[-1])
+        done = close.iloc[:-1]                      # شموع مكتملة فقط للعوائد
+        crypto = asset_class(sym) == "crypto"
+        h = 7 if crypto else 5                      # أسبوع: 7 أيام للكريبتو، 5 جلسات لغيره
+        lr = np.log(done).diff().dropna()
+        sd = float(lr.iloc[-STATS_LOOKBACK:].std(ddof=1))
+        sh = sd * float(np.sqrt(h))
+        out.update(price=price, h=h, crypto=crypto, sd_day=sd, sigma=price * sh, sigma_pct=100 * sh,
+                   lo68=price * float(np.exp(-sh)), hi68=price * float(np.exp(sh)),
+                   lo95=price * float(np.exp(-2 * sh)), hi95=price * float(np.exp(2 * sh)),
+                   lookback=int(min(STATS_LOOKBACK, len(lr))))
+        w = np.log(done.iloc[-STATS_HIST:]).diff(h).dropna()   # عوائد h-يوم متداخلة
+        if len(w) >= 120:
+            p = float((w > 0).mean())
+            neff = len(w) / h
+            margin = 1.96 * float(np.sqrt(p * (1 - p) / neff))
+            out.update(p_up=p, p_dn=1 - p, margin=margin, n_windows=int(len(w)),
+                       significant=bool(abs(p - 0.5) > margin),
+                       emp_lo95=price * float(np.exp(np.quantile(w, 0.025))),
+                       emp_hi95=price * float(np.exp(np.quantile(w, 0.975))))
+        else:
+            out["p_up"] = None
+    except Exception:
+        logger.exception("stats summary failed %s", sym)
+        out["error"] = "تعذر حساب الإحصاء"
+    return cache_set(f"statsum_{sym}", out)
+
+
 def general_trend(dd):
     """الاتجاه العام (طويل): الإغلاق وEMA50 بالنسبة لـEMA200 على اليومي (شمعة مكتملة). None إن قلّت البيانات."""
     c = dd["close"]
@@ -3688,6 +3734,11 @@ CHART_HTML = r"""<!DOCTYPE html>
   #trendBar .tc.up{border-color:var(--buy)}#trendBar .tc.dn{border-color:var(--sell)}
   #trendBar .tc.mu{color:var(--mute)}
   #trendBar .sm{color:var(--mute);font-size:12px}
+  #statBar{display:none;flex-wrap:wrap;gap:6px 8px;align-items:center;padding:6px 14px;border-bottom:1px solid var(--hair);background:var(--bg);font-size:13px}
+  #statBar .tc{border:1px solid var(--hair);border-radius:6px;padding:0 10px;display:inline-flex;gap:6px;align-items:baseline;line-height:1.9}
+  #statBar .tc b{font-weight:600}
+  #statBar .tc.up{border-color:var(--buy)}#statBar .tc.dn{border-color:var(--sell)}#statBar .tc.mu{color:var(--mute)}
+  #statBar .sm{color:var(--mute);font-size:12px}
   #layers{position:absolute;top:88px;inset-inline-start:14px;z-index:30;background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px;width:250px;display:none;box-shadow:0 10px 30px rgba(0,0,0,.45)}
   #layers.show{display:block}
   #layers h4{margin:0 0 6px;font-size:12px;font-weight:500;color:var(--mute)}
@@ -3783,6 +3834,7 @@ CHART_HTML = r"""<!DOCTYPE html>
     <a class="btn" id="back" href="/dashboard">اللوحة</a>
   </div>
   <div id="trendBar"><span class="sm">جارٍ حساب الاتجاه…</span></div>
+  <div id="statBar"></div>
   <div id="layers">
     <h4>مستوى التفاصيل</h4>
     <div class="grp"><span class="seg"><button data-mode="clean">نظيف</button><button data-mode="full">تفصيلي</button></span></div>
@@ -3835,6 +3887,23 @@ function trEsc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){retu
 function trChip(label,v,why,note){var t=(v==null)?null:TRN[String(v)];
   if(!t)return '<span class="tc mu" title="'+trEsc(why||'')+'">'+label+': <b>غير متاح</b></span>';
   return '<span class="tc '+t[2]+'" title="'+trEsc(why||'')+'">'+label+': <b>'+t[0]+' '+t[1]+(v===0&&note?' ('+trEsc(note)+')':'')+'</b></span>'}
+function stF(v){var a=Math.abs(v),d=a>=1000?0:a>=10?2:4;return Number(v).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d})}
+function loadStats(){var sym=st.sym;st.stSym=sym;
+  fetch('/api/prob?symbol='+encodeURIComponent(sym),{headers:HDR}).then(function(r){return r.json()}).then(function(j){
+    var el=$('statBar');if(!el||sym!==st.sym||st.tf!=='1d'||!j)return;el.style.display='flex';
+    if(j.error){el.innerHTML='<span class="sm">'+trEsc(j.error)+'</span>';return}
+    var h='<span class="tc"><span class="sm">الإحصاء والاحتمالات · '+j.h+(j.crypto?' أيام':' جلسات')+'</span></span>'
+     +'<span class="tc">الإغلاق: <b dir="ltr">'+stF(j.price)+'</b></span>'
+     +'<span class="tc">σ: <b dir="ltr">±'+stF(j.sigma)+'</b> <span class="sm" dir="ltr">('+j.sigma_pct.toFixed(1)+'%)</span></span>'
+     +'<span class="tc">نطاق 68%: <b dir="ltr">'+stF(j.lo68)+' – '+stF(j.hi68)+'</b></span>'
+     +'<span class="tc">نطاق 95%: <b dir="ltr">'+stF(j.lo95)+' – '+stF(j.hi95)+'</b></span>';
+    var s=['μ = الإغلاق (بلا اتجاه)','σ من آخر '+j.lookback+' يوماً'];
+    if(j.p_up!=null){var p=Math.round(100*j.p_up),mg=Math.round(100*j.margin),sig=j.significant;
+      h+='<span class="tc '+(sig?(p>50?'up':'dn'):'mu')+'">احتمال الصعود: <b>'+p+'%</b> · الهبوط: <b>'+(100-p)+'%</b> <span class="sm" dir="ltr">(±'+mg+')</span></span>';
+      s.push('الاحتمال = نسبة النوافذ الصاعدة في آخر '+j.n_windows+' نافذة');
+      if(!sig)s.push('لا فرق معنوي عن 50%، أي شبه رمية عملة');
+      s.push('النطاق التاريخي 95%: '+stF(j.emp_lo95)+' – '+stF(j.emp_hi95))}
+    el.innerHTML=h+'<span class="sm">'+trEsc(s.join(' · '))+'</span>'}).catch(function(){})}
 function loadTrend(){var sym=st.sym;st.trSym=sym;
   fetch('/api/trend?symbol='+encodeURIComponent(sym),{headers:HDR}).then(function(r){return r.json()}).then(function(j){
     if(sym!==st.sym||!j)return;var el=$('trendBar');if(!el)return;
@@ -4327,6 +4396,7 @@ function load(first){
   markTf();paintList();
   var sym=st.sym;
   if((first&&st.trSym!==sym)||++trN%5===0)loadTrend();
+  if(st.tf==='1d'){if(first||trN%5===0)loadStats()}else{var sb=$('statBar');if(sb)sb.style.display='none'}
   fetch('/api/ohlc?symbol='+encodeURIComponent(sym)+'&interval='+st.tf,{headers:HDR}).then(function(r){
     return r.json().then(function(j){return {ok:r.ok,j:j}})}).then(function(x){
     if(sym!==st.sym)return;
@@ -4921,6 +4991,18 @@ def api_trend():
     if not SYMBOL_RE.match(symbol):
         return jsonify({"error": "رمز غير صالح"}), 400
     return jsonify(clean(trend_summary(symbol)))
+
+
+@app.route("/api/prob")
+def api_prob():
+    if not authorized():
+        return jsonify({"error": "غير مصرح"}), 401
+    if rate_limited(client_ip(), limit=60, bucket="stats"):
+        return jsonify({"error": "عدد الطلبات كبير"}), 429
+    symbol = normalize_symbol(request.args.get("symbol", "BTC-USD"))
+    if not SYMBOL_RE.match(symbol):
+        return jsonify({"error": "رمز غير صالح"}), 400
+    return jsonify(clean(stats_summary(symbol)))
 
 
 @app.route("/dashboard")
