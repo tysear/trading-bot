@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.4 (web)
+Quant Trading Bot v6.5 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -1342,6 +1342,12 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_key ON alerts(symbol, interval, kind)")
         conn.execute("CREATE TABLE IF NOT EXISTS deriv_hist (ts REAL NOT NULL, symbol TEXT NOT NULL, funding REAL, oi REAL)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_deriv_sym_ts ON deriv_hist(symbol, ts)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS journal ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL NOT NULL, opened_at REAL NOT NULL, "
+            "symbol TEXT NOT NULL, side INTEGER NOT NULL, entry REAL NOT NULL, sl REAL NOT NULL, "
+            "exit_price REAL, r REAL, rule TEXT NOT NULL DEFAULT 'other', note TEXT, closed_at REAL)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_journal_opened ON journal(opened_at)")
         conn.commit()
 
 
@@ -2715,7 +2721,7 @@ svg{display:block;width:120px;height:26px}
     <option value="SI=F">الفضة SI=F</option><option value="SOL-USD">SOL</option><option value="AUDUSD=X">AUD/USD</option><option value="USDCAD=X">USD/CAD</option><option value="NVDA">NVDA</option><option value="AAPL">AAPL</option><option value="TSLA">TSLA</option><option value="^GSPC">S&amp;P 500</option></select></label>
   <label>المدة (يوم) <input id="days" value="300" inputmode="numeric"></label>
   <label>كل <input id="stride" value="3" inputmode="numeric" style="width:50px"> شموع</label>
-  <button id="run">ابدأ الاختبار</button><a class="b" id="back" href="/chart">الشارت</a>
+  <button id="run">ابدأ الاختبار</button><a class="b" id="back" href="/chart">الشارت</a><a class="b" id="jr" href="/journal" style="background:transparent;color:var(--bone);border:1px solid var(--hair)">سجل</a>
 </div>
 <div id="prog"><i></i></div><div id="st"></div>
 <div id="out"></div>
@@ -2731,7 +2737,7 @@ R وحدة المخاطرة: -1R يعني خسارة الوقف كاملاً، �
 (function(){
 var $=function(i){return document.getElementById(i)};
 var token=new URLSearchParams(location.search).get('token')||'',HDR={'X-Token':token},timer=null;
-$('back').href='/chart'+(token?'?token='+encodeURIComponent(token):'');
+$('back').href='/chart'+(token?'?token='+encodeURIComponent(token):'');$('jr').href='/journal'+(token?'?token='+encodeURIComponent(token):'');
 function f(v,d){return v==null||!isFinite(v)?'-':Number(v).toFixed(d==null?2:d)}
 function spark(a){if(!a||a.length<2)return '';var w=120,h=26,mn=Math.min.apply(0,a.concat([0])),mx=Math.max.apply(0,a.concat([0])),r=(mx-mn)||1;
  var p=a.map(function(v,i){return (i/(a.length-1)*w).toFixed(1)+','+(h-2-(v-mn)/r*(h-4)).toFixed(1)}).join(' ');
@@ -2969,7 +2975,7 @@ label.k{font-size:13px;color:var(--mute);display:flex;gap:6px;align-items:center
   <label class="k"><input type="checkbox" id="onlyfull"> كل توافق كامل</label>
   <label class="k">رصيد $ <input class="num" id="bal" inputmode="decimal" placeholder="اختياري"></label>
   <label class="k">مخاطرة % <input class="num" id="rk" inputmode="decimal" value="1"></label>
-  <a class="b" id="back" href="/chart">الشارت</a>
+  <a class="b" id="back" href="/chart">الشارت</a><a class="b" id="jr" href="/journal" style="background:transparent;color:var(--bone);border:1px solid var(--hair)">سجل</a>
 </div>
 <div id="st"></div>
 <div id="out"></div>
@@ -2982,7 +2988,7 @@ label.k{font-size:13px;color:var(--mute);display:flex;gap:6px;align-items:center
 (function(){
 var $=function(i){return document.getElementById(i)};
 var token=new URLSearchParams(location.search).get('token')||'',HDR={'X-Token':token},busy=false,last=null;
-$('back').href='/chart'+(token?'?token='+encodeURIComponent(token):'');
+$('back').href='/chart'+(token?'?token='+encodeURIComponent(token):'');$('jr').href='/journal'+(token?'?token='+encodeURIComponent(token):'');
 function ld(k){try{return localStorage.getItem(k)||''}catch(e){return ''}}
 function sv(k,v){try{localStorage.setItem(k,v)}catch(e){}}
 $('syms').value=ld('hunt_syms');$('bal').value=ld('hunt_bal');$('rk').value=ld('hunt_rk')||'1';
@@ -3701,6 +3707,7 @@ CHART_HTML = r"""<!DOCTYPE html>
     <a class="btn" id="flBtn" href="/flow">كبار</a>
     <a class="btn" id="hnBtn" href="/hunter">صيد</a>
     <a class="btn" id="btBtn" href="/backtest">اختبار</a>
+    <a class="btn" id="jnBtn" href="/journal">سجل</a>
     <a class="btn" id="back" href="/dashboard">اللوحة</a>
   </div>
   <div id="layers">
@@ -3771,6 +3778,7 @@ st.list=lsGet('chart_list',null);if(!st.list||!st.list.length)st.list=DEF_LIST.s
 if(st.list.indexOf(st.sym)<0)st.list.unshift(st.sym);
 $('back').href='/dashboard'+(token?'?token='+encodeURIComponent(token):'');
 $('btBtn').href='/backtest'+(token?'?token='+encodeURIComponent(token):'');
+$('jnBtn').href='/journal'+(token?'?token='+encodeURIComponent(token):'');
 $('hnBtn').href='/hunter'+(token?'?token='+encodeURIComponent(token):'');
 $('flBtn').href='/flow'+(token?'?token='+encodeURIComponent(token):'');
 $('nwBtn').href='/news'+(token?'?token='+encodeURIComponent(token):'');
@@ -4909,6 +4917,464 @@ def api_evaluate():
     except Exception:
         logger.exception("evaluate failed")
         return jsonify({"error": "تعذر تحديث النتائج"}), 500
+
+
+# ==========================================
+# سجل الصفقات الفعلية (v6.5): معلومات فقط، لا يغيّر الإشارات ولا الخطط ولا التنبيهات
+# ==========================================
+JR_RULES = {"align": "اتفاق كل الإشارات", "his": "قاعدتي (اتجاه 1d + افتتاح اليوم)",
+            "bot": "إشارة البوت فقط", "other": "أخرى"}
+JR_MAX_ROWS = 5000
+JR_PRIOR_N = 5          # أولي متشكك: يعادل 5 صفقات وهمية متوسطها صفر
+JR_MIN_STATS = 5        # أقل عدد صفقات لحساب الاحتمال
+JR_MIN_SIM = 10         # أقل عدد صفقات مغلقة للمحاكاة
+JR_RISKS = (0.25, 0.5, 1.0, 1.5, 2.0, 3.0)   # نسب المخاطرة المقارنة (% من الحساب)
+JR_DD_LIMIT = 0.20      # تراجع الحساب المعتبر خطيراً
+JR_DD_PROB = 0.05       # أعلى احتمال مقبول لهذا التراجع
+
+
+def _jr_pos(v):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if np.isfinite(x) and x > 0 else None
+
+
+def jr_calc_r(side, entry, sl, exit_price):
+    return side * (exit_price - entry) / abs(entry - sl)
+
+
+def jr_clean_trade(d, now=None):
+    """يتحقق من صفقة واحدة. يعيد (سجل، None) أو (None، رسالة خطأ بالعربية)."""
+    now = now or time.time()
+    symbol = normalize_symbol(str(d.get("symbol", "")))
+    if not SYMBOL_RE.match(symbol or ""):
+        return None, "رمز غير صالح"
+    s = str(d.get("side", "")).strip().lower()
+    side = 1 if s in ("buy", "1", "long", "شراء") else -1 if s in ("sell", "-1", "short", "بيع") else 0
+    if side == 0:
+        return None, "اختر شراء أو بيع"
+    entry, sl = _jr_pos(d.get("entry")), _jr_pos(d.get("sl"))
+    if entry is None or sl is None:
+        return None, "أدخل سعر الدخول والوقف كأرقام موجبة"
+    if (side > 0 and sl >= entry) or (side < 0 and sl <= entry):
+        return None, "الوقف يجب أن يكون تحت الدخول في الشراء وفوقه في البيع"
+    if abs(entry - sl) / entry < 0.0003:
+        return None, "الوقف قريب جداً من الدخول"
+    opened = _jr_pos(d.get("opened_at")) or now
+    opened = min(opened, now + 3600)
+    if opened < now - 3 * 365 * 86400:
+        return None, "التاريخ قديم جداً"
+    exit_price, r, closed = None, None, None
+    if d.get("exit") not in (None, ""):
+        exit_price = _jr_pos(d.get("exit"))
+        if exit_price is None:
+            return None, "سعر الخروج غير صالح"
+        r = jr_calc_r(side, entry, sl, exit_price)
+        if abs(r) > 50:
+            return None, "قيمة R غير معقولة، تحقق من الأرقام"
+        closed = max(min(_jr_pos(d.get("closed_at")) or now, now + 3600), opened)
+    rule = str(d.get("rule", "other"))
+    return {"opened_at": opened, "symbol": symbol, "side": side, "entry": entry, "sl": sl,
+            "exit_price": exit_price, "r": r, "closed_at": closed,
+            "rule": rule if rule in JR_RULES else "other",
+            "note": str(d.get("note", "") or "").strip()[:200]}, None
+
+
+def jr_insert(conn, t):
+    return conn.execute(
+        "INSERT INTO journal (created_at, opened_at, symbol, side, entry, sl, exit_price, r, rule, note, closed_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (time.time(), t["opened_at"], t["symbol"], t["side"], t["entry"], t["sl"], t["exit_price"], t["r"],
+         t["rule"], t["note"], t["closed_at"]))
+
+
+def jr_row(r):
+    return {"id": r["id"], "opened_at": r["opened_at"], "symbol": r["symbol"], "side": r["side"],
+            "entry": r["entry"], "sl": r["sl"], "exit": r["exit_price"], "r": r["r"], "rule": r["rule"],
+            "note": r["note"] or "", "closed_at": r["closed_at"],
+            "risk_pct": abs(r["entry"] - r["sl"]) / r["entry"] * 100}
+
+
+def jr_posterior(arr):
+    """احتمال أن متوسط R الحقيقي أكبر من صفر، مع أولي متشكك يسحب المتوسط نحو الصفر."""
+    n = len(arr)
+    if n < JR_MIN_STATS:
+        return {"p_pos": None, "lo": None, "hi": None, "post_mean": None}
+    m, s = float(arr.mean()), max(float(arr.std(ddof=1)), 1e-9)
+    pm = n * m / (n + JR_PRIOR_N)
+    ps = s / float(np.sqrt(n + JR_PRIOR_N))
+    draws = pm + ps * np.random.default_rng(7).standard_t(n - 1, size=40000)
+    return {"p_pos": float((draws > 0).mean()), "lo": float(np.quantile(draws, 0.05)),
+            "hi": float(np.quantile(draws, 0.95)), "post_mean": pm}
+
+
+def jr_group_stats(rs):
+    """rs بترتيب زمني. يعيد إحصاءات مجموعة صفقات مغلقة."""
+    arr = np.asarray(rs, float)
+    n = len(arr)
+    streak = cur = 0
+    for x in arr:
+        cur = cur + 1 if x < 0 else 0
+        streak = max(streak, cur)
+    wins = int((arr > 0).sum())
+    out = {"n": n, "wins": wins, "losses": int((arr < 0).sum()), "hit": 100.0 * wins / n,
+           "avg": float(arr.mean()), "total": float(arr.sum()), "best": float(arr.max()),
+           "worst": float(arr.min()), "streak": streak}
+    out.update(jr_posterior(arr))
+    return out
+
+
+def jr_simulate(rs, horizon=100, paths=4000, seed=11):
+    """يسحب من R صفقاتك (مع الإرجاع) ويحاكي الحساب بمخاطرة ثابتة لكل صفقة.
+    السيناريوهان يستعملان السحب نفسه: «كما سُجّل»، و«بلا ميزة» بعد طرح المتوسط."""
+    arr = np.asarray(rs, float)
+    if len(arr) < JR_MIN_SIM:
+        return None
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(arr), size=(paths, horizon))
+    out = {"horizon": horizon, "paths": paths, "mean_r": float(arr.mean())}
+    for name, a in (("recorded", arr), ("neutral", arr - arr.mean())):
+        R = a[idx]
+        rows = []
+        for risk in JR_RISKS:
+            eq = np.cumprod(np.maximum(1.0 + risk / 100.0 * R, 0.0), axis=1)
+            peak = np.maximum.accumulate(np.concatenate([np.ones((paths, 1)), eq], axis=1), axis=1)[:, 1:]
+            mdd = (eq / peak - 1.0).min(axis=1)
+            fin = eq[:, -1]
+            rows.append({"risk": risk, "median": 100 * (float(np.median(fin)) - 1),
+                         "p5": 100 * (float(np.quantile(fin, 0.05)) - 1),
+                         "p95": 100 * (float(np.quantile(fin, 0.95)) - 1),
+                         "p_loss": 100 * float((fin < 1).mean()),
+                         "med_dd": 100 * float(np.median(mdd)),
+                         "p_dd": 100 * float((mdd < -JR_DD_LIMIT).mean())})
+        out[name] = rows
+    ok = [r["risk"] for r in out["neutral"] if r["p_dd"] <= 100 * JR_DD_PROB]
+    out["safe_risk"] = max(ok) if ok else None
+    return out
+
+
+def jr_overview(sim_rule="all", horizon=100):
+    _ensure_db()
+    with _db_lock, closing(db_connect()) as conn:
+        rows = [jr_row(r) for r in conn.execute("SELECT * FROM journal ORDER BY opened_at DESC, id DESC").fetchall()]
+    closed = sorted([t for t in rows if t["r"] is not None], key=lambda t: (t["closed_at"] or 0, t["id"]))
+    stats = []
+    for key, label in (("all", "كل الصفقات"),) + tuple(JR_RULES.items()):
+        ts = closed if key == "all" else [t for t in closed if t["rule"] == key]
+        if ts:
+            stats.append(dict(jr_group_stats([t["r"] for t in ts]), key=key, label=label))
+    src = closed if sim_rule == "all" else [t for t in closed if t["rule"] == sim_rule]
+    return {"ts": time.time(), "trades": rows, "stats": stats, "rules": JR_RULES,
+            "sim": jr_simulate([t["r"] for t in src], horizon), "sim_n": len(src), "sim_min": JR_MIN_SIM,
+            "dd_limit": 100 * JR_DD_LIMIT, "dd_prob": 100 * JR_DD_PROB}
+
+
+def _jr_guard(bucket, limit):
+    if not authorized():
+        return jsonify({"error": "غير مصرح"}), 401
+    if rate_limited(client_ip(), limit=limit, bucket=bucket):
+        return jsonify({"error": "عدد الطلبات كبير"}), 429
+    return None
+
+
+def _jr_body():
+    d = request.get_json(silent=True)
+    return d if isinstance(d, dict) else {}
+
+
+JR_HTML = r"""<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>سجل الصفقات</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0b1317;--panel:#101b21;--raise:#16252d;--hair:#223540;--bone:#eae4d6;--mute:#8a9ba3;--buy:#38d9a9;--sell:#ff6f59;--wait:#d4b36a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--bone);font-family:"IBM Plex Sans Arabic",Tahoma,sans-serif;line-height:1.8}
+main{max-width:900px;margin:0 auto;padding:18px 16px 60px}
+h1{font-size:20px;margin:0 0 4px}.sub{color:var(--mute);font-size:13px;margin-bottom:14px}
+h2{font-size:15px;margin:24px 0 8px;font-weight:600}
+.bar{display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center}
+button,a.b{background:var(--bone);color:var(--bg);border:0;border-radius:6px;padding:7px 16px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
+a.b.o,button.g{background:transparent;color:var(--bone);border:1px solid var(--hair)}
+button:disabled{opacity:.5}
+.n{font-variant-numeric:tabular-nums;direction:ltr;unicode-bidi:isolate;display:inline-block}
+.up{color:var(--buy)}.dn{color:var(--sell)}.mu{color:var(--mute)}.wt{color:var(--wait)}
+.box{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px 14px;font-size:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+label.f{display:block;font-size:12px;color:var(--mute)}
+.in,select{width:100%;background:var(--raise);color:var(--bone);border:1px solid var(--hair);border-radius:6px;padding:7px 10px;font:inherit;font-size:14px}
+.in.cx{width:130px}
+.seg{display:flex;gap:0}
+.seg button{flex:1;background:var(--raise);color:var(--bone);border:1px solid var(--hair);border-radius:0;padding:7px 8px}
+.seg button:first-child{border-radius:0 6px 6px 0}.seg button:last-child{border-radius:6px 0 0 6px}
+.seg button.on.buy{background:var(--buy);color:var(--bg);border-color:var(--buy)}
+.seg button.on.sell{background:var(--sell);color:var(--bg);border-color:var(--sell)}
+#prev{font-size:13px;margin-top:8px;min-height:22px}
+#fmsg{font-size:13px}
+.card{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:10px 14px;margin-top:8px;font-size:14px;border-inline-start:4px solid var(--hair)}
+.card.up{border-inline-start-color:var(--buy)}.card.dn{border-inline-start-color:var(--sell)}
+.card .t{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.tag{font-size:11px;border:1px solid var(--hair);border-radius:4px;padding:0 7px;color:var(--mute)}
+.vals{display:flex;flex-wrap:wrap;gap:4px 18px;margin-top:4px;font-size:13px;color:var(--mute)}
+.vals b{color:var(--bone);font-weight:500;font-size:14px}
+.row{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:8px 12px;margin-top:6px;font-size:13px}
+.row .t{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.row button{padding:2px 10px;font-size:12px;margin-inline-start:auto}
+.tw{overflow-x:auto;border:1px solid var(--hair);border-radius:8px;background:var(--panel)}
+table{border-collapse:collapse;width:100%;font-size:13px;min-width:560px}
+th,td{padding:7px 10px;text-align:right;border-bottom:1px solid var(--hair);white-space:nowrap}
+th{color:var(--mute);font-weight:500;background:var(--raise)}
+tr:last-child td{border-bottom:0}
+td.n,th.n{display:table-cell}
+.note{background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px 14px;margin-top:18px;font-size:13px;color:var(--mute)}
+.note b{color:var(--bone);font-weight:500}
+.warnbox{border:1px solid var(--wait);border-radius:8px;padding:10px 14px;margin-top:10px;font-size:13px;color:var(--wait)}
+</style></head><body><main>
+<h1>سجل صفقاتك الفعلية</h1>
+<div class="sub">سجّل كل صفقة تدخلها، الرابحة والخاسرة، لنعرف أداء قاعدتك فعلاً. معلومات للاطلاع فقط، لا تغيّر إشارات البوت ولا خططه ولا تنبيهاته.</div>
+<div class="bar"><a class="b o" id="chart" href="/chart">الشارت</a><a class="b o" id="hunt" href="/hunter">الصيد</a><a class="b o" id="bt" href="/backtest">الاختبار</a></div>
+
+<h2>صفقة جديدة</h2>
+<div class="box">
+  <div class="grid">
+    <div><label class="f">الرمز</label><input class="in" id="sym" list="syms" placeholder="مثل GC=F أو BTC-USD" autocomplete="off">
+      <datalist id="syms"><option value="BTC-USD"><option value="ETH-USD"><option value="XRP-USD"><option value="SOL-USD"><option value="GC=F"><option value="SI=F"><option value="CL=F"><option value="EURUSD=X"><option value="GBPUSD=X"><option value="USDJPY=X"><option value="NVDA"><option value="^GSPC"></datalist></div>
+    <div><label class="f">الاتجاه</label><div class="seg"><button class="buy" id="sbuy" type="button">شراء</button><button class="sell" id="ssell" type="button">بيع</button></div></div>
+    <div><label class="f">سعر الدخول</label><input class="in" id="en" inputmode="decimal"></div>
+    <div><label class="f">وقف الخسارة</label><input class="in" id="sl" inputmode="decimal"></div>
+    <div><label class="f">سعر الخروج (فارغ إن كانت مفتوحة)</label><input class="in" id="ex" inputmode="decimal"></div>
+    <div><label class="f">لماذا دخلت؟</label><select id="rule"></select></div>
+    <div><label class="f">وقت الدخول</label><input class="in" id="when" type="datetime-local"></div>
+    <div><label class="f">ملاحظة (اختياري)</label><input class="in" id="note" maxlength="200"></div>
+  </div>
+  <div id="prev"></div>
+  <div class="bar" style="margin-top:8px"><button id="add">سجّل الصفقة</button><span id="fmsg"></span></div>
+</div>
+
+<h2>صفقات مفتوحة</h2><div id="open"></div>
+<h2>الأداء حسب القاعدة</h2><div id="stats"></div>
+<h2>المحاكاة: كم أخاطر؟</h2>
+<div class="bar"><label class="mu" style="font-size:13px">من صفقات <select id="srule" style="width:auto"></select></label>
+  <label class="mu" style="font-size:13px">عدد الصفقات القادمة <input class="in" id="hz" value="100" inputmode="numeric" style="width:80px"></label><button class="g" id="resim">حدّث</button></div>
+<div id="sim"></div>
+<h2>الصفقات المغلقة</h2><div id="hist"></div>
+
+<h2>نسخة احتياطية</h2>
+<div class="bar"><a class="b o" id="exp" href="/api/journal/export">تصدير الصفقات</a>
+  <label class="b o" style="cursor:pointer">استيراد من ملف<input type="file" id="imp" accept="application/json,.json" style="display:none"></label><span id="bmsg" class="mu" style="font-size:13px"></span></div>
+
+<div class="note"><b>كيف تقرأ الصفحة</b><br>
+<b>R:</b> (الخروج − الدخول) ÷ مسافة الوقف، بحسب الاتجاه. الوقف الكامل = -1R. لا تشمل السبريد والعمولة، فضعها في سعر الخروج إن أردت الدقة.<br>
+<b>احتمال المتوسط > 0:</b> احتمال أن متوسط R الحقيقي لقاعدتك أكبر من صفر بعد صفقاتك. يبدأ الحساب بأولي متشكك (كأن لديك 5 صفقات متوسطها صفر)، فلا يقفز مع صفقتين رابحتين. تظهر الأرقام من 5 صفقات، ولا تعتمد عليها قبل 30 صفقة.<br>
+<b>المحاكاة:</b> تسحب من R صفقاتك عشوائياً (مع الإرجاع) وتحاكي حسابك بمخاطرة ثابتة لكل صفقة. «كما سُجّل» يفترض أن أداءك السابق سيستمر. «بلا ميزة» يطرح المتوسط ليريك الحالة لو كانت ميزتك وهماً، وهو الأنسب لاختيار نسبة المخاطرة. تفترض الصفقات مستقلة، فقد تقلّل من سلاسل الخسارة الحقيقية، وهي ليست توقعاً للمستقبل.<br>
+<b>حفظ البيانات:</b> السجل في قاعدة بيانات البوت. إن لم يكن على Railway حجم دائم (Volume) وضُبط TRACKER_DB على مساره، فقد يُمسح السجل عند كل نشر جديد. صدّر نسخة بعد كل جلسة تسجيل.</div>
+</main>
+<script>
+(function(){
+var $=function(i){return document.getElementById(i)},token=new URLSearchParams(location.search).get('token')||'',HDR={'X-Token':token},PH={'X-Token':token,'Content-Type':'application/json'};
+function lk(i,p){$(i).href=p+(token?'?token='+encodeURIComponent(token):'')}lk('chart','/chart');lk('hunt','/hunter');lk('bt','/backtest');lk('exp','/api/journal/export');
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function f(v,d){return v==null||!isFinite(v)?'-':Number(v).toFixed(d==null?2:d)}
+function sg(v,d){return v==null||!isFinite(v)?'-':(v>0?'+':'')+Number(v).toFixed(d==null?2:d)}
+function nm(v){return String(v==null?'':v).replace(/[٠-٩]/g,function(c){return c.charCodeAt(0)-1632}).replace(/٫/g,'.').replace(/[,،\s]/g,'')}
+function at(ts){var d=new Date(ts*1000);return d.toLocaleDateString('ar',{day:'numeric',month:'numeric'})+' '+d.toLocaleTimeString('ar',{hour:'2-digit',minute:'2-digit'})}
+function z(n){return (n<10?'0':'')+n}
+function nowLocal(){var d=new Date();return d.getFullYear()+'-'+z(d.getMonth()+1)+'-'+z(d.getDate())+'T'+z(d.getHours())+':'+z(d.getMinutes())}
+function api(path,body){return fetch(path,{method:body?'POST':'GET',headers:body?PH:HDR,body:body?JSON.stringify(body):undefined}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||'خطأ');return j},function(){throw new Error('رد غير صالح')})})}
+var side=0,RULES={},data=null;
+$('when').value=nowLocal();
+function setSide(s){side=s;$('sbuy').className='buy'+(s>0?' on':'');$('ssell').className='sell'+(s<0?' on':'');prev()}
+$('sbuy').onclick=function(){setSide(1)};$('ssell').onclick=function(){setSide(-1)};
+function prev(){var e=parseFloat(nm($('en').value)),s=parseFloat(nm($('sl').value)),x=parseFloat(nm($('ex').value)),t='';
+ if(e>0&&s>0&&e!==s){
+  if(side&&((side>0&&s>=e)||(side<0&&s<=e)))t='<span class="dn">الوقف في الجهة الخاطئة</span>';
+  else{t='المخاطرة: <b class="n">'+f(Math.abs(e-s)/e*100)+'%</b> من السعر';
+   if(x>0&&side){var r=side*(x-e)/Math.abs(e-s);t+=' · النتيجة <b class="n '+(r>0?'up':'dn')+'">'+sg(r)+'R</b>'}}}
+ $('prev').innerHTML=t}
+['en','sl','ex'].forEach(function(i){$(i).oninput=prev});
+function msg(el,t,bad){el.className=bad?'dn':'up';el.textContent=t}
+$('add').onclick=function(){
+ var b={symbol:$('sym').value.trim(),side:side>0?'buy':side<0?'sell':'',entry:nm($('en').value),sl:nm($('sl').value),exit:nm($('ex').value),rule:$('rule').value,note:$('note').value,opened_at:Date.parse($('when').value)/1000||0};
+ $('add').disabled=true;
+ api('/api/journal/add',b).then(function(){msg($('fmsg'),'تم الحفظ');['en','sl','ex','note'].forEach(function(i){$(i).value=''});$('when').value=nowLocal();prev();load()}).catch(function(e){msg($('fmsg'),e.message,1)}).then(function(){$('add').disabled=false})};
+function fill(sel,all){var h=all?'<option value="all">كل الصفقات</option>':'';for(var k in RULES)h+='<option value="'+k+'">'+esc(RULES[k])+'</option>';var v=sel.value;sel.innerHTML=h;if(v)sel.value=v}
+function openCard(t){return '<div class="card '+(t.side>0?'up':'dn')+'"><div class="t"><b>'+esc(t.symbol)+'</b><span class="tag">'+(t.side>0?'شراء':'بيع')+'</span><span class="tag">'+esc(RULES[t.rule]||'')+'</span><span class="mu">'+at(t.opened_at)+'</span></div>'
+ +'<div class="vals"><span>دخول <b class="n">'+esc(t.entry)+'</b></span><span>وقف <b class="n">'+esc(t.sl)+'</b></span><span>مخاطرة <b class="n">'+f(t.risk_pct)+'%</b></span></div>'
+ +(t.note?'<div class="mu" style="font-size:13px">'+esc(t.note)+'</div>':'')
+ +'<div class="bar" style="margin-top:6px"><input class="in cx" inputmode="decimal" placeholder="سعر الخروج" id="cx'+t.id+'"><button data-close="'+t.id+'">أغلق</button><button class="g" data-del="'+t.id+'">حذف</button></div></div>'}
+function histRow(t){return '<div class="row"><div class="t"><b>'+esc(t.symbol)+'</b><span class="tag">'+(t.side>0?'شراء':'بيع')+'</span><b class="n '+(t.r>0?'up':'dn')+'">'+sg(t.r)+'R</b><span class="mu n">'+esc(t.entry)+' ← '+esc(t.exit)+'</span><span class="tag">'+esc(RULES[t.rule]||'')+'</span><span class="mu">'+at(t.closed_at||t.opened_at)+'</span><button class="g" data-del="'+t.id+'">حذف</button></div>'+(t.note?'<div class="mu">'+esc(t.note)+'</div>':'')+'</div>'}
+function statsTable(a){if(!a.length)return '<div class="row mu">لا صفقات مغلقة بعد. سجّل صفقتك الأولى بالأعلى.</div>';
+ var h='<div class="tw"><table><tr><th>القاعدة</th><th>الصفقات</th><th>النجاح</th><th>متوسط R</th><th>إجمالي R</th><th>أسوأ سلسلة خسائر</th><th>احتمال المتوسط &gt; 0</th><th>المدى 90%</th></tr>';
+ a.forEach(function(s){var small=s.n<30;
+  h+='<tr><td>'+esc(s.label)+(small?' <span class="wt">(عينة صغيرة)</span>':'')+'</td><td class="n">'+s.n+'</td><td class="n">'+f(s.hit,0)+'% <span class="mu">('+s.wins+'/'+s.n+')</span></td>'
+   +'<td class="n '+(s.avg>0?'up':'dn')+'">'+sg(s.avg)+'</td><td class="n '+(s.total>0?'up':'dn')+'">'+sg(s.total,1)+'</td><td class="n">'+s.streak+'</td>'
+   +'<td class="n">'+(s.p_pos==null?'<span class="mu">—</span>':'<b class="'+(s.p_pos>=.8?'up':s.p_pos<=.2?'dn':'')+'">'+f(100*s.p_pos,0)+'%</b>')+'</td>'
+   +'<td class="n mu">'+(s.lo==null?'—':sg(s.lo)+' إلى '+sg(s.hi))+'</td></tr>'});
+ return h+'</table></div>'}
+function simTable(rows,title,sub){var h='<div class="mu" style="margin-top:12px;font-size:13px"><b style="color:var(--bone)">'+title+'</b> · '+sub+'</div><div class="tw"><table><tr><th>مخاطرة / صفقة</th><th>الوسيط</th><th>أسوأ 5%</th><th>أفضل 5%</th><th>احتمال الخسارة</th><th>وسيط أسوأ تراجع</th><th>احتمال تراجع &gt; 20%</th></tr>';
+ rows.forEach(function(r){var bad=r.p_dd>5;
+  h+='<tr><td class="n">'+f(r.risk)+'%</td><td class="n '+(r.median>0?'up':'dn')+'">'+sg(r.median,1)+'%</td><td class="n dn">'+sg(r.p5,1)+'%</td><td class="n up">'+sg(r.p95,1)+'%</td><td class="n">'+f(r.p_loss,0)+'%</td><td class="n">'+f(r.med_dd,1)+'%</td><td class="n '+(bad?'dn':'up')+'">'+f(r.p_dd,1)+'%</td></tr>'});
+ return h+'</table></div>'}
+function simHTML(d){var s=d.sim;
+ if(!s)return '<div class="row mu">تحتاج '+d.sim_min+' صفقات مغلقة على الأقل للمحاكاة. لديك '+d.sim_n+'.</div>';
+ var h='<div class="box">'+(s.safe_risk==null?'<span class="dn">حتى 0.25% لكل صفقة يتجاوز احتمال تراجع 20% حدّ 5% في سيناريو «بلا ميزة».</span>'
+  :'في سيناريو «بلا ميزة»، أعلى مخاطرة يبقى معها احتمال تراجع الحساب أكثر من 20% عند 5% أو أقل: <b class="n up">'+f(s.safe_risk)+'%</b> لكل صفقة (على '+s.horizon+' صفقة قادمة).')
+  +'<div class="mu" style="font-size:12px;margin-top:4px">متوسط R المسجّل: <span class="n">'+sg(s.mean_r)+'</span> · '+d.sim_n+' صفقة مغلقة · '+s.paths+' مسار</div></div>';
+ h+=simTable(s.neutral,'بلا ميزة (المتوسط صفر)','الحالة المتحفظة: لو كان ربحك السابق حظاً');
+ h+=simTable(s.recorded,'كما سُجّل','لو استمر أداؤك السابق كما هو');
+ return h}
+function render(d){data=d;RULES=d.rules;fill($('rule'));fill($('srule'),true);
+ var op=d.trades.filter(function(t){return t.r==null}),cl=d.trades.filter(function(t){return t.r!=null});
+ $('open').innerHTML=op.length?op.map(openCard).join(''):'<div class="row mu">لا صفقات مفتوحة.</div>';
+ $('stats').innerHTML=statsTable(d.stats);
+ $('sim').innerHTML=simHTML(d);
+ $('hist').innerHTML=cl.length?cl.slice(0,100).map(histRow).join('')+(cl.length>100?'<div class="row mu">يظهر آخر 100 فقط، والإحصاءات تشمل الكل.</div>':''):'<div class="row mu">لا صفقات مغلقة بعد.</div>'}
+function load(){var r=$('srule').value||'all',h=parseInt(nm($('hz').value),10)||100;
+ api('/api/journal?rule='+encodeURIComponent(r)+'&horizon='+h).then(function(d){render(d);$('srule').value=r}).catch(function(e){$('stats').innerHTML='<div class="row dn">'+esc(e.message)+'</div>'})}
+$('resim').onclick=load;$('srule').onchange=load;
+document.addEventListener('click',function(ev){var t=ev.target,c=t.getAttribute&&t.getAttribute('data-close'),dl=t.getAttribute&&t.getAttribute('data-del');
+ if(c){var x=nm($('cx'+c).value);t.disabled=true;api('/api/journal/close',{id:+c,exit:x}).then(load).catch(function(e){alert(e.message);t.disabled=false})}
+ else if(dl){if(!t.getAttribute('data-arm')){t.setAttribute('data-arm','1');var old=t.textContent;t.textContent='تأكيد الحذف';setTimeout(function(){t.removeAttribute('data-arm');t.textContent=old},4000)}
+  else api('/api/journal/delete',{id:+dl}).then(load).catch(function(e){alert(e.message)})}});
+$('imp').onchange=function(){var fl=this.files&&this.files[0];if(!fl)return;var rd=new FileReader();
+ rd.onload=function(){var j;try{j=JSON.parse(rd.result)}catch(e){msg($('bmsg'),'ملف غير صالح',1);return}
+  api('/api/journal/import',{trades:j.trades}).then(function(r){msg($('bmsg'),'أضيف '+r.added+' · تجاهل مكرر '+r.skipped+' · غير صالح '+r.invalid);load()}).catch(function(e){msg($('bmsg'),e.message,1)})};
+ rd.readAsText(fl);this.value=''};
+load();
+})();
+</script></body></html>"""
+
+
+@app.route("/journal")
+def journal_page():
+    if not authorized():
+        return Response("Unauthorized", status=401)
+    return Response(JR_HTML, mimetype="text/html")
+
+
+@app.route("/api/journal")
+def api_journal():
+    bad = _jr_guard("jr", 60)
+    if bad:
+        return bad
+    rule = request.args.get("rule", "all")
+    rule = rule if rule == "all" or rule in JR_RULES else "all"
+    try:
+        horizon = min(max(int(request.args.get("horizon", 100)), 10), 500)
+    except ValueError:
+        horizon = 100
+    return jsonify(clean(jr_overview(rule, horizon)))
+
+
+@app.route("/api/journal/add", methods=["POST"])
+def api_journal_add():
+    bad = _jr_guard("jradd", 40)
+    if bad:
+        return bad
+    t, err = jr_clean_trade(_jr_body())
+    if err:
+        return jsonify({"error": err}), 400
+    _ensure_db()
+    with _db_lock, closing(db_connect()) as conn:
+        if conn.execute("SELECT COUNT(*) FROM journal").fetchone()[0] >= JR_MAX_ROWS:
+            return jsonify({"error": "امتلأ السجل"}), 400
+        cur = jr_insert(conn, t)
+        conn.commit()
+    return jsonify({"ok": True, "id": cur.lastrowid})
+
+
+@app.route("/api/journal/close", methods=["POST"])
+def api_journal_close():
+    bad = _jr_guard("jradd", 40)
+    if bad:
+        return bad
+    d = _jr_body()
+    try:
+        tid = int(d.get("id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "صفقة غير معروفة"}), 400
+    _ensure_db()
+    with _db_lock, closing(db_connect()) as conn:
+        row = conn.execute("SELECT * FROM journal WHERE id=?", (tid,)).fetchone()
+        if row is None:
+            return jsonify({"error": "الصفقة غير موجودة"}), 404
+        if row["exit_price"] is not None:
+            return jsonify({"error": "الصفقة مغلقة أصلاً"}), 400
+        t, err = jr_clean_trade({"symbol": row["symbol"], "side": row["side"], "entry": row["entry"],
+                                 "sl": row["sl"], "exit": d.get("exit"), "opened_at": row["opened_at"],
+                                 "closed_at": d.get("closed_at"), "rule": row["rule"], "note": row["note"]})
+        if err or t["r"] is None:
+            return jsonify({"error": err or "أدخل سعر الخروج"}), 400
+        conn.execute("UPDATE journal SET exit_price=?, r=?, closed_at=? WHERE id=?",
+                     (t["exit_price"], t["r"], t["closed_at"], tid))
+        conn.commit()
+    return jsonify({"ok": True, "r": t["r"]})
+
+
+@app.route("/api/journal/delete", methods=["POST"])
+def api_journal_delete():
+    bad = _jr_guard("jradd", 40)
+    if bad:
+        return bad
+    try:
+        tid = int(_jr_body().get("id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "صفقة غير معروفة"}), 400
+    _ensure_db()
+    with _db_lock, closing(db_connect()) as conn:
+        cur = conn.execute("DELETE FROM journal WHERE id=?", (tid,))
+        conn.commit()
+    return jsonify({"ok": cur.rowcount > 0})
+
+
+@app.route("/api/journal/export")
+def api_journal_export():
+    bad = _jr_guard("jr", 60)
+    if bad:
+        return bad
+    _ensure_db()
+    with _db_lock, closing(db_connect()) as conn:
+        rows = [jr_row(r) for r in conn.execute("SELECT * FROM journal ORDER BY opened_at, id").fetchall()]
+    trades = [{"symbol": t["symbol"], "side": "buy" if t["side"] > 0 else "sell", "entry": t["entry"],
+               "sl": t["sl"], "exit": t["exit"], "opened_at": t["opened_at"], "closed_at": t["closed_at"],
+               "rule": t["rule"], "note": t["note"]} for t in rows]
+    body = json.dumps({"version": 1, "exported_at": time.time(), "trades": trades}, ensure_ascii=False, indent=1)
+    return Response(body, mimetype="application/json",
+                    headers={"Content-Disposition": "attachment; filename=journal.json"})
+
+
+@app.route("/api/journal/import", methods=["POST"])
+def api_journal_import():
+    bad = _jr_guard("jradd", 10)
+    if bad:
+        return bad
+    items = _jr_body().get("trades")
+    if not isinstance(items, list):
+        return jsonify({"error": "ملف غير صالح"}), 400
+    added = skipped = invalid = 0
+    _ensure_db()
+    with _db_lock, closing(db_connect()) as conn:
+        have = {(r["symbol"], round(r["opened_at"]), round(r["entry"], 8))
+                for r in conn.execute("SELECT symbol, opened_at, entry FROM journal").fetchall()}
+        room = JR_MAX_ROWS - len(have)
+        for it in items[:2000]:
+            t, err = jr_clean_trade(it if isinstance(it, dict) else {})
+            if err:
+                invalid += 1
+                continue
+            key = (t["symbol"], round(t["opened_at"]), round(t["entry"], 8))
+            if key in have or room <= 0:
+                skipped += 1
+                continue
+            jr_insert(conn, t)
+            have.add(key)
+            room -= 1
+            added += 1
+        conn.commit()
+    return jsonify({"ok": True, "added": added, "skipped": skipped, "invalid": invalid})
 
 
 def run_flask():
