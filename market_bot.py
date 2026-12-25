@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.5 (web)
+Quant Trading Bot v6.6 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -2886,6 +2886,59 @@ def hunt_one(sym):
     return cache_set(f"hunt_{sym}", item)
 
 
+TREND_WHY_TTL = 120
+
+
+def _trend_why(close, completed=True):
+    """نص يشرح سبب حالة الاتجاه اليومي (نفس شرط _bt_trend)."""
+    k = -2 if completed and len(close) > 2 else -1
+    e20, e50 = close.ewm(span=20, adjust=False).mean(), close.ewm(span=50, adjust=False).mean()
+    return (f"EMA20 {'فوق' if e20.iloc[k] > e50.iloc[k] else 'تحت'} EMA50 · "
+            f"الإغلاق {'فوق' if close.iloc[k] > e20.iloc[k] else 'تحت'} EMA20")
+
+
+def general_trend(dd):
+    """الاتجاه العام (طويل): الإغلاق وEMA50 بالنسبة لـEMA200 على اليومي (شمعة مكتملة). None إن قلّت البيانات."""
+    c = dd["close"]
+    if len(c) < 210:
+        return None, "بيانات يومية أقل من 210 شمعة"
+    e50, e200 = c.ewm(span=50, adjust=False).mean(), c.ewm(span=200, adjust=False).mean()
+    k = -2
+    below, above = c.iloc[k] < e200.iloc[k], c.iloc[k] > e200.iloc[k]
+    s = -1 if (below and e50.iloc[k] < e200.iloc[k]) else 1 if (above and e50.iloc[k] > e200.iloc[k]) else 0
+    why = f"الإغلاق {'فوق' if above else 'تحت'} EMA200 · EMA50 {'فوق' if e50.iloc[k] > e200.iloc[k] else 'تحت'} EMA200"
+    return s, why
+
+
+def trend_summary(sym):
+    """اتجاه الرمز كما يعرّفه البوت: يومي وعام و4h و1h. معلومات للعرض فقط، لا تدخل في الإشارات."""
+    hit = cache_get(f"trendsum_{sym}", TREND_WHY_TTL)
+    if hit is not None:
+        return hit
+    out = {"symbol": sym, "ts": time.time()}
+    try:
+        dd = fetch_ohlcv(sym, "1d")
+        if dd is None or len(dd) < 60:
+            out["error"] = "بيانات يومية غير كافية"
+            return cache_set(f"trendsum_{sym}", out)
+        out["d1"] = _hunt_trend_last(dd)
+        out["d1_why"] = _trend_why(dd["close"])
+        live = _hunt_trend_last(dd, False)
+        if live != out["d1"]:
+            out["d1_live"] = live       # شمعة اليوم الحالية تميل لحالة مختلفة
+        out["gen"], out["gen_why"] = general_trend(dd)
+        for key, iv, done in (("h4", "4h", True), ("h1", "1h", False)):
+            try:
+                d = fetch_ohlcv(sym, iv)
+                out[key] = _hunt_trend_last(d, done) if d is not None and len(d) > 60 else None
+            except Exception:
+                out[key] = None
+    except Exception:
+        logger.exception("trend summary failed %s", sym)
+        out["error"] = "تعذر حساب الاتجاه"
+    return cache_set(f"trendsum_{sym}", out)
+
+
 HUNT_ORDER = {"full": 0, "near": 1, "partial": 2, "invalid": 3, "wait": 4, "error": 5}
 
 
@@ -3616,7 +3669,13 @@ CHART_HTML = r"""<!DOCTYPE html>
   .btn:hover{color:var(--bone)}
   .btn.on{background:var(--bone);color:var(--bg);border-color:var(--bone)}
   #sideBtn{display:none}
-  #layers{position:absolute;top:50px;inset-inline-start:14px;z-index:30;background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px;width:250px;display:none;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+  #trendBar{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;padding:6px 14px;border-bottom:1px solid var(--hair);background:var(--bg);font-size:13px;min-height:36px}
+  #trendBar .tc{border:1px solid var(--hair);border-radius:6px;padding:0 10px;display:inline-flex;gap:6px;align-items:baseline;line-height:1.9}
+  #trendBar .tc b{font-weight:600}
+  #trendBar .tc.up{border-color:var(--buy)}#trendBar .tc.dn{border-color:var(--sell)}
+  #trendBar .tc.mu{color:var(--mute)}
+  #trendBar .sm{color:var(--mute);font-size:12px}
+  #layers{position:absolute;top:88px;inset-inline-start:14px;z-index:30;background:var(--panel);border:1px solid var(--hair);border-radius:8px;padding:12px;width:250px;display:none;box-shadow:0 10px 30px rgba(0,0,0,.45)}
   #layers.show{display:block}
   #layers h4{margin:0 0 6px;font-size:12px;font-weight:500;color:var(--mute)}
   #layers .grp{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
@@ -3710,6 +3769,7 @@ CHART_HTML = r"""<!DOCTYPE html>
     <a class="btn" id="jnBtn" href="/journal">سجل</a>
     <a class="btn" id="back" href="/dashboard">اللوحة</a>
   </div>
+  <div id="trendBar"><span class="sm">جارٍ حساب الاتجاه…</span></div>
   <div id="layers">
     <h4>مستوى التفاصيل</h4>
     <div class="grp"><span class="seg"><button data-mode="clean">نظيف</button><button data-mode="full">تفصيلي</button></span></div>
@@ -3757,6 +3817,20 @@ var $=function(i){return document.getElementById(i)};
 var qs=new URLSearchParams(location.search), token=qs.get('token')||'';
 var HDR={'X-Token':token};
 var TFS=['15m','1h','4h','1d'];
+var TRN={'1':['صاعد','▲','up'],'-1':['هابط','▼','dn'],'0':['جانبي','◆','mu']},trN=0;
+function trEsc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function trChip(label,v,why){var t=(v==null)?null:TRN[String(v)];
+  if(!t)return '<span class="tc mu" title="'+trEsc(why||'')+'">'+label+': <b>غير متاح</b></span>';
+  return '<span class="tc '+t[2]+'" title="'+trEsc(why||'')+'">'+label+': <b>'+t[0]+' '+t[1]+'</b></span>'}
+function loadTrend(){var sym=st.sym;st.trSym=sym;
+  fetch('/api/trend?symbol='+encodeURIComponent(sym),{headers:HDR}).then(function(r){return r.json()}).then(function(j){
+    if(sym!==st.sym||!j)return;var el=$('trendBar');if(!el)return;
+    if(j.error){el.innerHTML='<span class="sm">'+trEsc(j.error)+'</span>';return}
+    var h=trChip('الاتجاه اليومي',j.d1,j.d1_why)+trChip('الاتجاه العام',j.gen,j.gen_why)+trChip('4h',j.h4,'')+trChip('1h',j.h1,'');
+    var s=[];if(j.d1_why)s.push('اليومي: '+j.d1_why);
+    if(j.d1_live!=null&&TRN[String(j.d1_live)])s.push('مع شمعة اليوم الحالية: '+TRN[String(j.d1_live)][0]);
+    if(j.gen_why)s.push('العام: '+j.gen_why);
+    el.innerHTML=h+(s.length?'<span class="sm">'+trEsc(s.join(' · '))+'</span>':'')}).catch(function(){})}
 var DEF_LIST=['BTC-USD','ETH-USD','XRP-USD','SOL-USD','GC=F','EURUSD=X','GBPUSD=X','USDJPY=X','NVDA','^GSPC'];
 var NAMES={'GC=F':'الذهب','SI=F':'الفضة','CL=F':'النفط','EURUSD=X':'EUR/USD','GBPUSD=X':'GBP/USD','USDJPY=X':'USD/JPY','^GSPC':'S&P 500','^IXIC':'ناسداك','^DJI':'داو جونز'};
 var LV={'بيع قوي':0,'بيع حذر':1,'انتظار':2,'شراء حذر':3,'شراء قوي':4};
@@ -4239,6 +4313,7 @@ function load(first){
   if(first){showMsg('جارٍ تحميل '+st.sym+' …');loadDrawings();st.pending=null;$('title').textContent=st.sym}
   markTf();paintList();
   var sym=st.sym;
+  if((first&&st.trSym!==sym)||++trN%5===0)loadTrend();
   fetch('/api/ohlc?symbol='+encodeURIComponent(sym)+'&interval='+st.tf,{headers:HDR}).then(function(r){
     return r.json().then(function(j){return {ok:r.ok,j:j}})}).then(function(x){
     if(sym!==st.sym)return;
@@ -4821,6 +4896,18 @@ def api_ohlc():
     if data is None:
         return jsonify({"error": f"تعذر جلب بيانات {symbol}"}), 502
     return jsonify(clean(data))
+
+
+@app.route("/api/trend")
+def api_trend():
+    if not authorized():
+        return jsonify({"error": "غير مصرح"}), 401
+    if rate_limited(client_ip(), limit=60, bucket="trend"):
+        return jsonify({"error": "عدد الطلبات كبير"}), 429
+    symbol = normalize_symbol(request.args.get("symbol", "BTC-USD"))
+    if not SYMBOL_RE.match(symbol):
+        return jsonify({"error": "رمز غير صالح"}), 400
+    return jsonify(clean(trend_summary(symbol)))
 
 
 @app.route("/dashboard")
