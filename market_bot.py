@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.8.1 (web)
+Quant Trading Bot v6.8.2 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -4333,7 +4333,10 @@ function _drawCone(right){
   if(yn!=null)chip('68%',x0+H*.55*bw,yn,'rgba(127,180,201,.9)');
   if(S.p_up!=null){var pu=Math.round(100*S.p_up),sg=S.significant,cu=sg?(pu>50?'#38d9a9':'#ff6f59'):'#8a9ba3';
     chip('▲ '+pu+'%',xl,y0-18,sg&&pu>50?'#38d9a9':'#8a9ba3');chip('▼ '+(100-pu)+'%',xl,y0+18,sg&&pu<50?'#ff6f59':'#8a9ba3')}
-  return 'مرسوم';
+  var cw=ctx.canvas.width,chh=ctx.canvas.height;
+  ctx.beginPath();ctx.arc(x0,y0,7,0,7);ctx.lineWidth=3;ctx.setLineDash([]);ctx.strokeStyle='#ffd166';ctx.stroke();
+  ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(xH,Y(P0*Math.exp(2*sd*Math.sqrt(H))));ctx.lineWidth=2;ctx.strokeStyle='#ffd166';ctx.stroke();
+  return 'مرسوم x0='+Math.round(x0)+' y0='+Math.round(y0)+' bw='+bw.toFixed(1)+' xH='+Math.round(xH)+' right='+Math.round(right)+' cv='+cw+'x'+chh+' dpr='+(window.devicePixelRatio||1)+' y+2σ='+Math.round(Y(P0*Math.exp(2*sd*Math.sqrt(H))))+' sdDay='+sd.toFixed(4);
 }
 function drawCone(right){var s;ctx.save();
   try{s=_drawCone(right)}catch(e){s='خطأ برمجي: '+e.message;try{console.error(e)}catch(_){}}
