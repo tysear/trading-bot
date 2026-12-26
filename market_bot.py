@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.8 (web)
+Quant Trading Bot v6.8.1 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -3903,7 +3903,7 @@ function loadStats(){var sym=st.sym;st.stSym=sym;
       s.push('الاحتمال = نسبة النوافذ الصاعدة في آخر '+j.n_windows+' نافذة');
       if(!sig)s.push('لا فرق معنوي عن 50%، أي شبه رمية عملة');
       s.push('النطاق التاريخي 95%: '+stF(j.emp_lo95)+' – '+stF(j.emp_hi95))}
-    el.innerHTML=h+'<span class="sm">'+trEsc(s.join(' · '))+'</span>'}).catch(function(){})}
+    el.innerHTML=h+'<span class="sm">'+trEsc(s.join(' · '))+'</span><span class="sm" id="coneDbg">'+(st.coneState?'المخروط: '+trEsc(st.coneState):'')+'</span>'}).catch(function(){})}
 function loadTrend(){var sym=st.sym;st.trSym=sym;
   fetch('/api/trend?symbol='+encodeURIComponent(sym),{headers:HDR}).then(function(r){return r.json()}).then(function(j){
     if(sym!==st.sym||!j)return;var el=$('trendBar');if(!el)return;
@@ -4296,17 +4296,19 @@ function draw(){
   if(st.pending&&st.hover)drawShape(Object.assign({},st.pending,{p2:st.hover}),right,true);
   ctx.restore();
 }
-function drawCone(right){
+function _drawCone(right){
   var S=st.stats,d=st.data;
-  if(!st.ind.cone||st.tf!=='1d'||!S||S.error||S.symbol!==st.sym||!(S.sd_day>0)||!d||!d.candles.length)return;
-  var cs=d.candles,x0=X(cs[cs.length-1].time),P0=S.price,y0=Y(P0);if(x0==null||y0==null)return;
+  if(!st.ind.cone||st.tf!=='1d')return '';
+  if(!S)return 'لا إحصاء محمّل';if(S.error)return 'خطأ إحصاء: '+S.error;if(S.symbol!==st.sym)return 'رمز مختلف '+S.symbol;
+  if(!(S.sd_day>0))return 'σ غير صالح';if(!d||!d.candles.length)return 'لا شموع';
+  var cs=d.candles,x0=X(cs[cs.length-1].time),P0=S.price,y0=Y(P0);if(x0==null||y0==null)return 'تعذر حساب الإحداثيات (x='+x0+' y='+y0+')';
   var bw=0;if(cs.length>1){var xp=X(cs[cs.length-2].time);if(xp!=null)bw=x0-xp}if(!(bw>1))bw=8;
   var H=S.h,sd=S.sd_day,xH=x0+H*bw;
   function px(k,m){return Y(P0*Math.exp(m*sd*Math.sqrt(k)))}
   var ks=[];for(var i=0;i<=H*4;i++)ks.push(i/4);
   function path(m1,m2){ctx.beginPath();ks.forEach(function(k,i){var x=x0+k*bw,y=px(k,m1);if(y==null)return;i?ctx.lineTo(x,y):ctx.moveTo(x,y)});
     for(var j=ks.length-1;j>=0;j--){var y=px(ks[j],m2);if(y!=null)ctx.lineTo(x0+ks[j]*bw,y)}ctx.closePath()}
-  ctx.save();ctx.direction='ltr';ctx.textAlign='left';
+  ctx.direction='ltr';ctx.textAlign='left';
   path(2,-2);ctx.fillStyle='rgba(127,180,201,.10)';ctx.fill();
   path(1,-1);ctx.fillStyle='rgba(127,180,201,.18)';ctx.fill();
   [[2,.55,[4,4]],[-2,.55,[4,4]],[1,.9,[]],[-1,.9,[]]].forEach(function(l){
@@ -4331,8 +4333,12 @@ function drawCone(right){
   if(yn!=null)chip('68%',x0+H*.55*bw,yn,'rgba(127,180,201,.9)');
   if(S.p_up!=null){var pu=Math.round(100*S.p_up),sg=S.significant,cu=sg?(pu>50?'#38d9a9':'#ff6f59'):'#8a9ba3';
     chip('▲ '+pu+'%',xl,y0-18,sg&&pu>50?'#38d9a9':'#8a9ba3');chip('▼ '+(100-pu)+'%',xl,y0+18,sg&&pu<50?'#ff6f59':'#8a9ba3')}
-  ctx.restore();
+  return 'مرسوم';
 }
+function drawCone(right){var s;ctx.save();
+  try{s=_drawCone(right)}catch(e){s='خطأ برمجي: '+e.message;try{console.error(e)}catch(_){}}
+  ctx.restore();
+  if(s!==st.coneState){st.coneState=s;var el=$('coneDbg');if(el)el.textContent=s?'المخروط: '+s:''}}
 function drawShape(g,right,preview){
   ctx.lineWidth=1.5;ctx.strokeStyle=preview?'rgba(234,228,214,.6)':'#eae4d6';
   if(g.type==='hline'){var y=Y(g.p1.price);if(y==null)return;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(right,y);ctx.stroke();
