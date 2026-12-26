@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.7 (web)
+Quant Trading Bot v6.8 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -3842,7 +3842,7 @@ CHART_HTML = r"""<!DOCTYPE html>
     <div class="grp"><span class="seg"><button data-scale="normal">عادي</button><button data-scale="log">لوغاريتمي</button></span></div>
     <h4>الطبقات</h4>
     <div class="grp"><button class="btn" data-ind="plan">الخطة</button><button class="btn" data-ind="smc">SMC</button><button class="btn" data-ind="news">الأخبار</button>
-      <button class="btn" data-ind="ema">EMA</button><button class="btn" data-ind="bb">BB</button><button class="btn" data-ind="vol">الحجم</button><button class="btn" data-ind="sub">RSI/MACD</button></div>
+      <button class="btn" data-ind="ema">EMA</button><button class="btn" data-ind="bb">BB</button><button class="btn" data-ind="vol">الحجم</button><button class="btn" data-ind="sub">RSI/MACD</button><button class="btn" data-ind="cone">مخروط الاحتمالات (1d)</button></div>
     <div data-cls="fx"><h4>الرياضيات والجلسات (فوركس/معادن/أسهم)</h4>
       <div class="grp"><button class="btn" data-ind="der">لوحة المشتقات</button><button class="btn" data-ind="sess">الجلسات</button></div></div>
     <div data-cls="cx" style="display:none"><h4>الكريبتو</h4>
@@ -3890,7 +3890,7 @@ function trChip(label,v,why,note){var t=(v==null)?null:TRN[String(v)];
 function stF(v){var a=Math.abs(v),d=a>=1000?0:a>=10?2:4;return Number(v).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d})}
 function loadStats(){var sym=st.sym;st.stSym=sym;
   fetch('/api/prob?symbol='+encodeURIComponent(sym),{headers:HDR}).then(function(r){return r.json()}).then(function(j){
-    var el=$('statBar');if(!el||sym!==st.sym||st.tf!=='1d'||!j)return;el.style.display='flex';
+    var el=$('statBar');if(!el||sym!==st.sym||st.tf!=='1d'||!j)return;st.stats=j;dirty=true;el.style.display='flex';
     if(j.error){el.innerHTML='<span class="sm">'+trEsc(j.error)+'</span>';return}
     var h='<span class="tc"><span class="sm">الإحصاء والاحتمالات · '+j.h+(j.crypto?' أيام':' جلسات')+'</span></span>'
      +'<span class="tc">الإغلاق: <b dir="ltr">'+stF(j.price)+'</b></span>'
@@ -3921,7 +3921,7 @@ var COL=['#ff6f59','#ff6f59','#d4b36a','#38d9a9','#38d9a9'];
 var OPA=[1,.55,1,.55,1];
 var lastSel=(function(){try{return JSON.parse(localStorage.getItem('chart_last'))||{}}catch(e){return {}}})();
 var st={sym:(qs.get('symbol')||lastSel.sym||'XRP-USD').toUpperCase(),tf:qs.get('tf')||lastSel.tf||'1h',tool:'cursor',pending:null,hover:null,data:null,
-        ind:{ema:true,bb:false,vol:true,smc:true,news:true,sub:false,plan:true,der:true,sess:true,fund:true},mode:'clean',planOpen:false,
+        ind:{ema:true,bb:false,vol:true,smc:true,news:true,sub:false,plan:true,der:true,sess:true,fund:true,cone:true},mode:'clean',planOpen:false,
         drawings:[],list:[],sig:{},busy:false,why:[]};
 if(TFS.indexOf(st.tf)<0)st.tf='1h';
 var OFF=-new Date().getTimezoneOffset()*60;
@@ -3976,6 +3976,10 @@ var candle=chart.addCandlestickSeries({autoscaleInfoProvider:function(orig){
     var lv=[P.entry,P.sl,P.tp1.price,P.tp2.price],lo=r.priceRange.minValue,hi=r.priceRange.maxValue;
     lv.forEach(function(v){if(v<lo)lo=v;if(v>hi)hi=v});
     r.priceRange={minValue:lo,maxValue:hi};
+  }
+  var S=st.stats;
+  if(st.ind.cone&&st.tf==='1d'&&S&&!S.error&&S.symbol===st.sym&&S.lo95>0){
+    r.priceRange={minValue:Math.min(r.priceRange.minValue,S.lo95),maxValue:Math.max(r.priceRange.maxValue,S.hi95)};
   }
   return r},upColor:'#38d9a9',downColor:'#ff6f59',borderVisible:false,wickUpColor:'#38d9a9',wickDownColor:'#ff6f59'});
 var vol=chart.addHistogramSeries({priceFormat:{type:'volume'},priceScaleId:'vol',lastValueVisible:false,priceLineVisible:false});
@@ -4069,7 +4073,7 @@ function render(first){
     pl(P.entry,'#eae4d6','دخول',0);pl(P.sl,'#ff6f59','وقف',0);
     pl(P.tp1.price,'#38d9a9','هدف 1',2);pl(P.tp2.price,'#38d9a9','هدف 2',2);
   }
-  if(first){chart.timeScale().setVisibleLogicalRange({from:Math.max(0,cs.length-100),to:cs.length+8})}
+  if(first){var cone=st.ind.cone&&st.tf==='1d',extra=cone?(d.asset_class==='crypto'?7:5)+14:8;chart.timeScale().setVisibleLogicalRange({from:Math.max(0,cs.length-(cone?55:100)),to:cs.length+extra})}
   else if(range){try{chart.timeScale().setVisibleLogicalRange(range)}catch(e){}}
   headPrice(d.candles[d.candles.length-1]);
   var s=d.signal;if(s){setGauge(s.action,s.score,s.reasons,s.note);st.sig[st.sym]=s.action;paintList()}
@@ -4287,8 +4291,46 @@ function draw(){
       ctx.fillText('R:R '+P.tp2.rr.toFixed(1),Math.max(x0+6,4),Math.min(yE,y2)+13);
     }
   }
+  drawCone(right);
   st.drawings.forEach(function(g){drawShape(g,right,false)});
   if(st.pending&&st.hover)drawShape(Object.assign({},st.pending,{p2:st.hover}),right,true);
+  ctx.restore();
+}
+function drawCone(right){
+  var S=st.stats,d=st.data;
+  if(!st.ind.cone||st.tf!=='1d'||!S||S.error||S.symbol!==st.sym||!(S.sd_day>0)||!d||!d.candles.length)return;
+  var cs=d.candles,x0=X(cs[cs.length-1].time),P0=S.price,y0=Y(P0);if(x0==null||y0==null)return;
+  var bw=0;if(cs.length>1){var xp=X(cs[cs.length-2].time);if(xp!=null)bw=x0-xp}if(!(bw>1))bw=8;
+  var H=S.h,sd=S.sd_day,xH=x0+H*bw;
+  function px(k,m){return Y(P0*Math.exp(m*sd*Math.sqrt(k)))}
+  var ks=[];for(var i=0;i<=H*4;i++)ks.push(i/4);
+  function path(m1,m2){ctx.beginPath();ks.forEach(function(k,i){var x=x0+k*bw,y=px(k,m1);if(y==null)return;i?ctx.lineTo(x,y):ctx.moveTo(x,y)});
+    for(var j=ks.length-1;j>=0;j--){var y=px(ks[j],m2);if(y!=null)ctx.lineTo(x0+ks[j]*bw,y)}ctx.closePath()}
+  ctx.save();ctx.direction='ltr';ctx.textAlign='left';
+  path(2,-2);ctx.fillStyle='rgba(127,180,201,.10)';ctx.fill();
+  path(1,-1);ctx.fillStyle='rgba(127,180,201,.18)';ctx.fill();
+  [[2,.55,[4,4]],[-2,.55,[4,4]],[1,.9,[]],[-1,.9,[]]].forEach(function(l){
+    ctx.beginPath();ks.forEach(function(k,i){var x=x0+k*bw,y=px(k,l[0]);if(y==null)return;i?ctx.lineTo(x,y):ctx.moveTo(x,y)});
+    ctx.strokeStyle='rgba(127,180,201,'+l[1]+')';ctx.lineWidth=1;ctx.setLineDash(l[2]);ctx.stroke()});
+  ctx.setLineDash([5,4]);ctx.strokeStyle='rgba(234,228,214,.85)';ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(xH+Math.min(bw*5,70),y0);ctx.stroke();ctx.setLineDash([]);
+  // منحنى التوزيع عند نهاية الأفق
+  var A=Math.min(bw*5,70),zs=[];for(var z=-3;z<=3.001;z+=.25)zs.push(z);
+  function bell(z1,z2,fill){ctx.beginPath();var f=true;zs.forEach(function(z){if(z<z1-1e-9||z>z2+1e-9)return;var y=px(H,z);if(y==null)return;var x=xH+A*Math.exp(-z*z/2);f?ctx.moveTo(xH,y):0;ctx.lineTo(x,y);f=false});
+    var yl=px(H,z2);if(yl!=null)ctx.lineTo(xH,yl);ctx.closePath();ctx.fillStyle=fill;ctx.fill()}
+  bell(-3,3,'rgba(127,180,201,.16)');bell(-1,1,'rgba(127,180,201,.30)');
+  ctx.beginPath();var f0=true;zs.forEach(function(z){var y=px(H,z);if(y==null)return;var x=xH+A*Math.exp(-z*z/2);f0?ctx.moveTo(x,y):ctx.lineTo(x,y);f0=false});ctx.strokeStyle='rgba(127,180,201,.9)';ctx.lineWidth=1.2;ctx.stroke();
+  ctx.beginPath();ctx.arc(x0,y0,3.5,0,7);ctx.fillStyle='#eae4d6';ctx.fill();
+  // تسميات
+  function chip(txt,x,y,col,al){ctx.font='11px sans-serif';var w=ctx.measureText(txt).width+8,xx=al==='r'?x-w:x;if(xx+w>right-2)xx=right-2-w;if(xx<2)xx=2;
+    ctx.fillStyle='rgba(11,19,23,.82)';ctx.fillRect(xx,y-9,w,16);ctx.fillStyle=col;ctx.fillText(txt,xx+4,y+3)}
+  var xl=xH+A+6;
+  [[2,'+2σ'],[1,'+1σ'],[-1,'-1σ'],[-2,'-2σ']].forEach(function(l){var y=px(H,l[0]);if(y!=null)chip(l[1]+' '+fmtP(P0*Math.exp(l[0]*sd*Math.sqrt(H))),xl,y,'#7fb4c9')});
+  chip('Close = μ '+fmtP(P0),xl,y0,'#eae4d6');
+  var ym=px(H*.55,1.5),yn=px(H*.55,.5);
+  if(ym!=null)chip('95%',x0+H*.55*bw,ym,'rgba(127,180,201,.9)');
+  if(yn!=null)chip('68%',x0+H*.55*bw,yn,'rgba(127,180,201,.9)');
+  if(S.p_up!=null){var pu=Math.round(100*S.p_up),sg=S.significant,cu=sg?(pu>50?'#38d9a9':'#ff6f59'):'#8a9ba3';
+    chip('▲ '+pu+'%',xl,y0-18,sg&&pu>50?'#38d9a9':'#8a9ba3');chip('▼ '+(100-pu)+'%',xl,y0+18,sg&&pu<50?'#ff6f59':'#8a9ba3')}
   ctx.restore();
 }
 function drawShape(g,right,preview){
@@ -4377,7 +4419,7 @@ TFS.forEach(function(t){var b=document.createElement('button');b.textContent=t;b
 function markTf(){tfBox.querySelectorAll('button').forEach(function(b){b.classList.toggle('on',b.dataset.tf===st.tf)})}
 $('layBtn').onclick=function(e){$('layers').classList.toggle('show');e.stopPropagation()};
 document.addEventListener('click',function(e){var l=$('layers');if(l.classList.contains('show')&&!l.contains(e.target))l.classList.remove('show')});
-document.querySelectorAll('[data-ind]').forEach(function(b){b.onclick=function(){var k=b.dataset.ind;st.ind[k]=!st.ind[k];lsSet('chart_ind2',st.ind);render(false)}});
+document.querySelectorAll('[data-ind]').forEach(function(b){b.onclick=function(){var k=b.dataset.ind;st.ind[k]=!st.ind[k];lsSet('chart_ind2',st.ind);render(k==='cone')}});
 document.querySelectorAll('[data-scale]').forEach(function(b){b.onclick=function(){st.log=b.dataset.scale==='log';lsSet('chart_log',st.log);applyScale();dirty=true}});
 document.querySelectorAll('[data-mode]').forEach(function(b){b.onclick=function(){st.mode=b.dataset.mode;lsSet('chart_mode',st.mode);render(false)}});
 document.querySelectorAll('[data-tool]').forEach(function(b){b.onclick=function(){
