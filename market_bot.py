@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.8.3 (web)
+Quant Trading Bot v6.8.4 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -2908,7 +2908,8 @@ def _d1_note(close):
     return None
 
 
-STATS_LOOKBACK = 30    # أيام لحساب التذبذب
+STATS_LOOKBACK = 30    # أيام التذبذب الكلاسيكي (للمقارنة)
+STATS_ROBUST = 60      # أيام التذبذب المتين (MAD) المستخدم في النطاقات
 STATS_HIST = 365       # أيام لحساب نسبة النوافذ الصاعدة
 STATS_TTL = 300
 
@@ -2931,9 +2932,12 @@ def stats_summary(sym):
         crypto = asset_class(sym) == "crypto"
         h = 7 if crypto else 5                      # أسبوع: 7 أيام للكريبتو، 5 جلسات لغيره
         lr = np.log(done).diff().dropna()
-        sd = float(lr.iloc[-STATS_LOOKBACK:].std(ddof=1))
+        sd_classic = float(lr.iloc[-STATS_LOOKBACK:].std(ddof=1))
+        rr = lr.iloc[-STATS_ROBUST:]
+        mad = float(np.median(np.abs(rr - np.median(rr)))) * 1.4826   # لا يتأثر بيوم شاذ واحد
+        sd = mad if (np.isfinite(mad) and mad > 0) else sd_classic
         sh = sd * float(np.sqrt(h))
-        out.update(price=price, h=h, crypto=crypto, sd_day=sd, sigma=price * sh, sigma_pct=100 * sh,
+        out.update(price=price, h=h, crypto=crypto, sd_day=sd, sd_classic=sd_classic, robust_days=int(min(STATS_ROBUST, len(lr))), sigma=price * sh, sigma_pct=100 * sh,
                    lo68=price * float(np.exp(-sh)), hi68=price * float(np.exp(sh)),
                    lo95=price * float(np.exp(-2 * sh)), hi95=price * float(np.exp(2 * sh)),
                    lookback=int(min(STATS_LOOKBACK, len(lr))))
@@ -3897,13 +3901,14 @@ function loadStats(){var sym=st.sym;st.stSym=sym;
      +'<span class="tc">σ: <b dir="ltr">±'+stF(j.sigma)+'</b> <span class="sm" dir="ltr">('+j.sigma_pct.toFixed(1)+'%)</span></span>'
      +'<span class="tc">نطاق 68%: <b dir="ltr">'+stF(j.lo68)+' – '+stF(j.hi68)+'</b></span>'
      +'<span class="tc">نطاق 95%: <b dir="ltr">'+stF(j.lo95)+' – '+stF(j.hi95)+'</b></span>';
-    var s=['μ = الإغلاق (بلا اتجاه)','σ من آخر '+j.lookback+' يوماً'];
+    var s=['μ = الإغلاق (بلا اتجاه)','σ متين (MAD) من آخر '+j.robust_days+' يوماً'];
+    if(j.sd_classic>0)s.push('σ كلاسيكي 30 يوماً: ±'+(100*j.sd_classic*Math.sqrt(j.h)).toFixed(1)+'%');
     if(j.p_up!=null){var p=Math.round(100*j.p_up),mg=Math.round(100*j.margin),sig=j.significant;
       h+='<span class="tc '+(sig?(p>50?'up':'dn'):'mu')+'">احتمال الصعود: <b>'+p+'%</b> · الهبوط: <b>'+(100-p)+'%</b> <span class="sm" dir="ltr">(±'+mg+')</span></span>';
       s.push('الاحتمال = نسبة النوافذ الصاعدة في آخر '+j.n_windows+' نافذة');
       if(!sig)s.push('لا فرق معنوي عن 50%، أي شبه رمية عملة');
       s.push('النطاق التاريخي 95%: '+stF(j.emp_lo95)+' – '+stF(j.emp_hi95))}
-    el.innerHTML=h+'<span class="sm">'+trEsc(s.join(' · '))+'</span><span class="sm" id="coneDbg">'+(st.coneState?'المخروط: '+trEsc(st.coneState):'')+'</span>'}).catch(function(){})}
+    el.innerHTML=h+'<span class="sm">'+trEsc(s.join(' · '))+'</span>'}).catch(function(){})}
 function loadTrend(){var sym=st.sym;st.trSym=sym;
   fetch('/api/trend?symbol='+encodeURIComponent(sym),{headers:HDR}).then(function(r){return r.json()}).then(function(j){
     if(sym!==st.sym||!j)return;var el=$('trendBar');if(!el)return;
@@ -4343,15 +4348,12 @@ function _drawCone(right){
   if(yn!=null)chip('68%',x0+H*.55*bw,yn,'rgba(127,180,201,.9)');
   if(S.p_up!=null){var pu=Math.round(100*S.p_up),sg=S.significant,cu=sg?(pu>50?'#38d9a9':'#ff6f59'):'#8a9ba3';
     chip('▲ '+pu+'%',xl,y0-18,sg&&pu>50?'#38d9a9':'#8a9ba3');chip('▼ '+(100-pu)+'%',xl,y0+18,sg&&pu<50?'#ff6f59':'#8a9ba3')}
-  var cw=ctx.canvas.width,chh=ctx.canvas.height;
-  ctx.beginPath();ctx.arc(x0,y0,7,0,7);ctx.lineWidth=3;ctx.setLineDash([]);ctx.strokeStyle='#ffd166';ctx.stroke();
-  ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(xH,Y(P0*Math.exp(2*sd*Math.sqrt(H))));ctx.lineWidth=2;ctx.strokeStyle='#ffd166';ctx.stroke();
-  return 'مرسوم x0='+Math.round(x0)+' y0='+Math.round(y0)+' bw='+bw.toFixed(1)+' xH='+Math.round(xH)+' right='+Math.round(right)+' cv='+cw+'x'+chh+' dpr='+(window.devicePixelRatio||1)+' y+2σ='+Math.round(Y(P0*Math.exp(2*sd*Math.sqrt(H))))+' sdDay='+sd.toFixed(4);
+  return 'مرسوم';
 }
 function drawCone(right){var s;ctx.save();
   try{s=_drawCone(right)}catch(e){s='خطأ برمجي: '+e.message;try{console.error(e)}catch(_){}}
   ctx.restore();
-  if(s!==st.coneState){st.coneState=s;var el=$('coneDbg');if(el)el.textContent=s?'المخروط: '+s:''}}
+  st.coneState=s;if(s&&s!=='مرسوم'){try{console.warn('cone:',s)}catch(_){}}}
 function drawShape(g,right,preview){
   ctx.lineWidth=1.5;ctx.strokeStyle=preview?'rgba(234,228,214,.6)':'#eae4d6';
   if(g.type==='hline'){var y=Y(g.p1.price);if(y==null)return;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(right,y);ctx.stroke();
