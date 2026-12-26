@@ -1,5 +1,5 @@
 """
-Quant Trading Bot v6.8.2 (web)
+Quant Trading Bot v6.8.3 (web)
 ============================
 تحليل كمي + الهندسة العكسية (Smart Money) + أخبار + ذكاء اصطناعي، مع رادار تنبيهات حي ومتابعة نتائج الإشارات.
 
@@ -3758,7 +3758,7 @@ CHART_HTML = r"""<!DOCTYPE html>
   #legend b{color:var(--bone);font-weight:500}
   #mainBox{position:relative;flex:3;min-height:200px}
   #main,#rsiBox,#macdBox,#derBox{width:100%;height:100%}
-  #ov{position:absolute;left:0;top:0;pointer-events:none}
+  #ov{position:absolute;left:0;top:0;pointer-events:none;z-index:4}
   #rsiWrap,#macdWrap,#derWrap{flex:.6;min-height:70px;position:relative;border-top:1px solid var(--hair);display:none}
   .tag{position:absolute;left:8px;top:3px;font-size:11px;color:var(--mute);z-index:3;pointer-events:none}
   #msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;color:var(--mute);z-index:5;direction:rtl;background:rgba(11,19,23,.9);line-height:1.9}
@@ -3890,7 +3890,7 @@ function trChip(label,v,why,note){var t=(v==null)?null:TRN[String(v)];
 function stF(v){var a=Math.abs(v),d=a>=1000?0:a>=10?2:4;return Number(v).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d})}
 function loadStats(){var sym=st.sym;st.stSym=sym;
   fetch('/api/prob?symbol='+encodeURIComponent(sym),{headers:HDR}).then(function(r){return r.json()}).then(function(j){
-    var el=$('statBar');if(!el||sym!==st.sym||st.tf!=='1d'||!j)return;st.stats=j;dirty=true;el.style.display='flex';
+    var el=$('statBar');if(!el||sym!==st.sym||st.tf!=='1d'||!j)return;st.stats=j;setConeSeries();dirty=true;el.style.display='flex';
     if(j.error){el.innerHTML='<span class="sm">'+trEsc(j.error)+'</span>';return}
     var h='<span class="tc"><span class="sm">الإحصاء والاحتمالات · '+j.h+(j.crypto?' أيام':' جلسات')+'</span></span>'
      +'<span class="tc">الإغلاق: <b dir="ltr">'+stF(j.price)+'</b></span>'
@@ -4006,6 +4006,16 @@ st.log=lsGet('chart_log',false)===true;
 function applyScale(){chart.priceScale('right').applyOptions({mode:st.log?LC.PriceScaleMode.Logarithmic:LC.PriceScaleMode.Normal,autoScale:true});
   document.querySelectorAll('[data-scale]').forEach(function(b){b.classList.toggle('on',(b.dataset.scale==='log')===st.log)})}
 
+var coneS=[[2,'+2σ','#7fb4c9',2],[1,'+1σ','#7fb4c9',0],[0,'μ','#eae4d6',1],[-1,'-1σ','#7fb4c9',0],[-2,'-2σ','#7fb4c9',2]].map(function(c){
+  var s=chart.addLineSeries({autoscaleInfoProvider:function(){return null},color:c[2],lineWidth:c[0]===0?2:2,lineStyle:c[3],priceLineVisible:false,lastValueVisible:true,title:c[1],crosshairMarkerVisible:false});s._m=c[0];return s});
+function setConeSeries(){
+  var S=st.stats,d=st.data,on=st.ind.cone&&st.tf==='1d'&&S&&!S.error&&S.symbol===st.sym&&S.sd_day>0&&d&&d.candles.length;
+  coneS.forEach(function(s){
+    if(!on){try{s.setData([])}catch(e){}return}
+    var t=tz(d.candles[d.candles.length-1].time),pts=[{time:t,value:S.price}],k=0,tt=t;
+    while(k<S.h){tt+=86400;if(!S.crypto){var wd=new Date(tt*1000).getUTCDay();if(wd===0||wd===6)continue}
+      k++;pts.push({time:tt,value:S.price*Math.exp(s._m*S.sd_day*Math.sqrt(k))})}
+    try{s.setData(pts)}catch(e){}})}
 function tv(arr){return (arr||[]).map(function(p){return {time:tz(p.time),value:p.value}})}
 function setPrecision(c){var last=c.length?c[c.length-1].close:1,a=Math.abs(last),d=a>=1000?2:a>=10?3:a>=1?4:6;
   candle.applyOptions({priceFormat:{type:'price',precision:d,minMove:Math.pow(10,-d)}})}
@@ -4041,7 +4051,7 @@ function render(first){
   var d=st.data;if(!d)return;
   var range=null;if(!first){try{range=chart.timeScale().getVisibleLogicalRange()}catch(e){}}
   var cs=d.candles.map(function(c){return {time:tz(c.time),open:c.open,high:c.high,low:c.low,close:c.close}});
-  setPrecision(d.candles);candle.setData(cs);
+  setPrecision(d.candles);candle.setData(cs);setConeSeries();
   vol.setData(d.candles.map(function(c){return {time:tz(c.time),value:c.volume,color:c.close>=c.open?'rgba(56,217,169,.3)':'rgba(255,111,89,.3)'}}));
   ema20.setData(tv(d.ema20));ema50.setData(tv(d.ema50));ema200.setData(tv(d.ema200));
   bbU.setData(tv(d.bb_upper));bbM.setData(tv(d.bb_mid));bbL.setData(tv(d.bb_lower));
